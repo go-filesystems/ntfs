@@ -78,6 +78,32 @@ Notes on current capabilities:
 - Directory rename: renaming a directory updates all nested entries.
 - Deletion: `DeleteDir` removes a directory and its contents recursively.
 
+## Extents (in-place patch support)
+
+The reader never writes. To let a caller overwrite bytes of an existing file
+in place on the raw block device (file size and allocation unchanged), the fs
+returned by `Open` also implements `ntfs.ExtentMapper`:
+
+```go
+m := fsys.(ntfs.ExtentMapper)
+if dirty, err := m.Dirty(); err != nil || dirty { /* refuse: volume not clean */ }
+exts, err := m.Extents(`/Windows/System32/config/SYSTEM`)
+// each Extent{FileOffset, DiskOffset, Length int64}: file bytes
+// [FileOffset, FileOffset+Length) live at device offset DiskOffset.
+```
+
+Extents cover `[0, file size)` exactly (clipped to the data size, not the
+allocated size). Physically adjacent runs are coalesced. Typed refusals, all
+testable with `errors.Is`: `ErrResident` (data lives in the MFT record),
+`ErrCompressed`, `ErrSparse` (a hole in range), `ErrEncrypted`,
+`ErrUninitialized` (initialized size below data size), `ErrIncomplete`
+(attribute-list span not resolvable); more than 2^20 extents wraps
+`ErrTooLarge`. `VolumeFlags()` and `Dirty()` expose `$VOLUME_INFORMATION`
+(`VolumeFlagDirty`, ...). Caveats: check `Dirty()` first; hibernation and Fast
+Startup state are not checked; overwriting through the device bypasses any
+journal, so the volume must be offline. Tests compare against ntfs-3g
+(`FuzzExtents` covers hostile images).
+
 ## Untrusted input
 
 An image is attacker-controlled data. Every allocation a value in the image can

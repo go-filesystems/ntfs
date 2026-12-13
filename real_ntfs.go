@@ -520,6 +520,11 @@ type attribute struct {
 	// non-resident payload
 	runs     []dataRun
 	realSize uint64 // logical data size in bytes (authoritative on the VCN-0 fragment)
+	initSize uint64 // initialized size (offset 0x38); bytes past it read as zeros
+	// vcnGap is set by mergeAttributes when the fragments of an attribute list
+	// are not contiguous in VCN, so the stitched runlist cannot be trusted to
+	// map a file offset to a cluster.
+	vcnGap bool
 	// startVCN/lastVCN bound the runlist fragment this attribute record
 	// carries. A single-record attribute starts at VCN 0; attribute-list
 	// fragments carry successive VCN ranges that resolveAttributes stitches
@@ -670,6 +675,9 @@ func (r *realNTFS) parseAttribute(buf []byte) (attribute, error) {
 	// (startVCN 0); later attribute-list fragments repeat the allocated size
 	// but resolveAttributes takes realSize from the VCN-0 fragment.
 	a.realSize = binary.LittleEndian.Uint64(buf[0x30:])
+	if len(buf) >= 0x40 {
+		a.initSize = binary.LittleEndian.Uint64(buf[0x38:])
+	}
 	runOff := int(binary.LittleEndian.Uint16(buf[0x20:]))
 	runData, err := safeio.Slice(buf, runOff, len(buf)-runOff)
 	if err != nil {

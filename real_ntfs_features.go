@@ -530,7 +530,14 @@ func mergeAttributes(all []attribute) []attribute {
 		})
 		merged := frags[0] // VCN-0 fragment carries realSize/flags/compUnit
 		merged.runs = nil
+		var next uint64 // the VCN the next fragment must start at
 		for _, f := range frags {
+			if f.startVCN != next {
+				merged.vcnGap = true
+			}
+			for _, run := range f.runs {
+				next += uint64(run.lengthClusters)
+			}
 			merged.runs = append(merged.runs, f.runs...)
 		}
 		out = append(out, merged)
