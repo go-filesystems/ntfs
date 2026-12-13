@@ -1,0 +1,379 @@
+package filesystem_ntfs
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func extentsTestVolume() *realNTFS {
+	// 4 KiB clusters, an image of 64 clusters.
+	return &realNTFS{f: &memDisk{data: make([]byte, 64*4096)}, partOffset: 8192,
+		boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
+}
+
+func nonRes(size uint64, runs ...dataRun) *attribute {
+	return &attribute{typeCode: attrData, nonResident: true, realSize: size, initSize: size, runs: runs}
+}
+
+func TestAttrExtentsMapsAndCoalesces(t *testing.T) {
+	r := extentsTestVolume()
+	// Runs: clusters 4..5, 6..7 (adjacent on disk: coalesced), 20 (a fragment).
+	a := nonRes(4096*5-100,
+		dataRun{lengthClusters: 2, startCluster: 4},
+		dataRun{lengthClusters: 2, startCluster: 6},
+		dataRun{lengthClusters: 3, startCluster: 20}, // only 1 cluster less 100 bytes is needed
+	)
+	got, err := r.attrExtents(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Extent{
+		{FileOffset: 0, DiskOffset: 8192 + 4*4096, Length: 4 * 4096},
+		{FileOffset: 4 * 4096, DiskOffset: 8192 + 20*4096, Length: 4096 - 100},
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	// An empty non-resident file has no extents.
+	if got, err := r.attrExtents(nonRes(0)); err != nil || len(got) != 0 {
+		t.Fatalf("empty file: %+v, %v", got, err)
+	}
+	// Trailing sparse allocation past the size is clipped away, not refused.
+	got, err = r.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 3}, dataRun{lengthClusters: 9, sparse: true, startCluster: -1}))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("trailing hole: %+v, %v", got, err)
+	}
+}
+
+func TestAttrExtentsRefusals(t *testing.T) {
+	r := extentsTestVolume()
+	run := dataRun{lengthClusters: 2, startCluster: 4}
+	cases := []struct {
+		name string
+		a    *attribute
+		want error
+	}{
+		{"resident", &attribute{typeCode: attrData, residentData: []byte("x"), realSize: 1}, ErrResident},
+		{"compressed", &attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, realSize: 8, initSize: 8, runs: []dataRun{run}}, ErrCompressed},
+		{"encrypted", &attribute{typeCode: attrData, nonResident: true, flags: attrFlagEncrypted, realSize: 8, initSize: 8, runs: []dataRun{run}}, ErrEncrypted},
+		{"hole", nonRes(3*4096, dataRun{lengthClusters: 1, startCluster: 4}, dataRun{lengthClusters: 1, sparse: true, startCluster: -1}, dataRun{lengthClusters: 1, startCluster: 9}), ErrSparse},
+		{"uninit", &attribute{typeCode: attrData, nonResident: true, realSize: 8192, initSize: 4096, runs: []dataRun{run}}, ErrUninitialized},
+		{"short runlist", nonRes(5*4096, run), ErrIncomplete},
+		{"gap", &attribute{typeCode: attrData, nonResident: true, realSize: 8192, initSize: 8192, runs: []dataRun{run}, vcnGap: true}, ErrIncomplete},
+		{"not from VCN 0", &attribute{typeCode: attrData, nonResident: true, realSize: 8192, initSize: 8192, runs: []dataRun{run}, startVCN: 3}, ErrIncomplete},
+	}
+	for _, c := range cases {
+		if got, err := r.attrExtents(c.a); !errors.Is(err, c.want) || got != nil {
+			t.Errorf("%s: got %+v, %v; want %v", c.name, got, err, c.want)
+		}
+	}
+	// Structural lies are refused, never wrapped around.
+	for name, a := range map[string]*attribute{
+		"past the image": nonRes(4096, dataRun{lengthClusters: 1, startCluster: 500}),
+		"forged start":   nonRes(4096, dataRun{lengthClusters: 1, startCluster: 1 << 62}),
+		"forged length":  nonRes(4096, dataRun{lengthClusters: 1 << 62, startCluster: 1}),
+		"huge size":      nonRes(1<<63, run),
+	} {
+		if got, err := r.attrExtents(a); err == nil || got != nil {
+			t.Errorf("%s: accepted: %+v", name, got)
+		}
+	}
+	// A result larger than the bound is refused.
+	runs := make([]dataRun, 0, maxExtents+2)
+	for i := 0; i < maxExtents+2; i++ {
+		runs = append(runs, dataRun{lengthClusters: 1, startCluster: int64(i%2) * 10}) // never adjacent
+	}
+	rr := &realNTFS{f: &memDisk{data: make([]byte, 64*4096)}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
+	if _, err := rr.attrExtents(nonRes(uint64(len(runs))*4096, runs...)); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("too many extents: %v", err)
+	}
+	// A bogus boot sector.
+	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(1)); err == nil {
+		t.Error("zero cluster size accepted")
+	}
+}
+
+func TestMergeAttributesFlagsAVCNGap(t *testing.T) {
+	frag := func(vcn uint64, n int64) attribute {
+		return attribute{typeCode: attrData, nonResident: true, startVCN: vcn, realSize: 1, runs: []dataRun{{lengthClusters: n, startCluster: 5}}}
+	}
+	if m := mergeAttributes([]attribute{frag(0, 4), frag(4, 4)}); len(m) != 1 || m[0].vcnGap {
+		t.Fatalf("contiguous fragments flagged: %+v", m)
+	}
+	if m := mergeAttributes([]attribute{frag(0, 4), frag(9, 4)}); len(m) != 1 || !m[0].vcnGap {
+		t.Fatalf("a gap was not flagged: %+v", m)
+	}
+	if m := mergeAttributes([]attribute{frag(2, 4)}); len(m) != 1 || !m[0].vcnGap {
+		t.Fatalf("a missing VCN-0 fragment was not flagged: %+v", m)
+	}
+}
+
+// FuzzExtents: whatever runlist, sizes and flags a hostile image gives,
+// attrExtents answers or refuses; when it answers, the extents are ordered,
+// non-empty, cover exactly the size and lie inside the image.
+func FuzzExtents(f *testing.F) {
+	f.Add(int64(2), int64(4), false, int64(3), int64(9), true, uint64(8192), uint64(8192), uint16(0), uint16(0), int64(0))
+	f.Add(int64(1<<62), int64(1<<62), false, int64(-1), int64(1), false, uint64(1<<63), uint64(1), uint16(0x8001), uint16(4), int64(1<<40))
+	f.Fuzz(func(t *testing.T, l1, s1 int64, sp1 bool, l2, s2 int64, sp2 bool, size, init uint64, flags, comp uint16, part int64) {
+		r := &realNTFS{f: &memDisk{data: make([]byte, 1<<20)}, partOffset: part, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
+		got, err := r.attrExtents(&attribute{typeCode: attrData, nonResident: true, flags: flags, compUnit: comp, realSize: size, initSize: init,
+			runs: []dataRun{{lengthClusters: l1, startCluster: s1, sparse: sp1}, {lengthClusters: l2, startCluster: s2, sparse: sp2}}})
+		if err != nil {
+			return
+		}
+		var covered int64
+		for _, e := range got {
+			if e.Length <= 0 || e.FileOffset != covered || e.DiskOffset < part || e.DiskOffset+e.Length > part+1<<20 {
+				t.Fatalf("bad extent %+v after %d bytes", e, covered)
+			}
+			covered += e.Length
+		}
+		if covered != int64(size) {
+			t.Fatalf("covered %d of %d", covered, size)
+		}
+	})
+}
+
+// ---- reference tool: ntfs-3g (mkntfs, FUSE mount) ----
+
+// ntfs3gRead reads rel through an ntfs-3g read-only mount of img.
+func ntfs3gRead(t *testing.T, e ntfs3gEnv, img, rel string) []byte {
+	t.Helper()
+	mnt := filepath.Join(t.TempDir(), "mnt")
+	if err := os.Mkdir(mnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, e.ntfs3g, "-o", "ro", img, mnt)
+	defer func() { _ = exec.Command(e.umount, mnt).Run() }()
+	b, err := os.ReadFile(filepath.Join(mnt, rel))
+	if err != nil {
+		t.Fatalf("ntfs-3g read %s: %v", rel, err)
+	}
+	return b
+}
+
+func readExtents(t *testing.T, img string, ex []Extent) []byte {
+	t.Helper()
+	f, err := os.Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []byte
+	for _, e := range ex {
+		buf := make([]byte, e.Length)
+		if _, err := f.ReadAt(buf, e.DiskOffset); err != nil {
+			t.Fatalf("read extent %+v: %v", e, err)
+		}
+		out = append(out, buf...)
+	}
+	return out
+}
+
+func TestInterop_Extents_Gold(t *testing.T) {
+	e := requireNtfs3g(t)
+	requireHostTool(t, "setfattr", "attr")
+	big := offsetPattern(3<<20 + 777)
+	var fragA, fragB []byte
+	fragC := offsetPattern(200<<10 + 5)
+	img := buildNtfs3gImage(t, e, func(mnt string) {
+		w := func(name string, b []byte) {
+			if err := os.WriteFile(filepath.Join(mnt, name), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w("big.bin", big)
+		w("small.txt", []byte("tiny, resident in the MFT record"))
+		// Two files grown alternately, so their clusters interleave.
+		fa, _ := os.Create(filepath.Join(mnt, "fa.bin"))
+		fb, _ := os.Create(filepath.Join(mnt, "fb.bin"))
+		for i := 0; i < 24; i++ {
+			chunk := bytes.Repeat([]byte{byte(i + 1)}, 40000)
+			fragA = append(fragA, chunk...)
+			fragB = append(fragB, chunk[:30000]...)
+			if _, err := fa.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+			_ = fa.Sync()
+			if _, err := fb.Write(chunk[:30000]); err != nil {
+				t.Fatal(err)
+			}
+			_ = fb.Sync()
+		}
+		fa.Close()
+		fb.Close()
+		// A file with a hole.
+		sp, _ := os.Create(filepath.Join(mnt, "sparse.bin"))
+		_ = sp.Truncate(1 << 20)
+		_, _ = sp.WriteAt(bytes.Repeat([]byte{7}, 8192), 512<<10)
+		sp.Close()
+		cdir := filepath.Join(mnt, "cdir")
+		sh(t, "mkdir", "-p", cdir)
+		sh(t, "setfattr", "-h", "-n", "system.ntfs_attrib_be", "-v", "0x00000800", cdir)
+		w("cdir/comp.txt", bytes.Repeat([]byte("compressible text. "), 20000))
+		// ntfs-3g allocates contiguously even after deletions, so a
+		// multi-extent file cannot be forced here; the multi-run mapping is
+		// covered by the synthetic-volume tests. This file checks the
+		// single-extent case again at an unaligned size.
+		w("frag.bin", fragC)
+	})
+
+	fs, err := Open(img, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := fs.(ExtentMapper)
+	if !ok {
+		t.Fatalf("%T is not an ExtentMapper", fs)
+	}
+	if dirty, err := m.Dirty(); err != nil || dirty {
+		t.Fatalf("Dirty on a cleanly unmounted image = %v, %v", dirty, err)
+	}
+	check := func(path string, want []byte) []Extent {
+		t.Helper()
+		ex, err := m.Extents(path)
+		if err != nil {
+			t.Fatalf("Extents(%s): %v", path, err)
+		}
+		var off int64
+		for _, x := range ex {
+			if x.FileOffset != off || x.Length <= 0 {
+				t.Fatalf("%s: extents not contiguous in the file: %+v", path, ex)
+			}
+			off += x.Length
+		}
+		if off != int64(len(want)) {
+			t.Fatalf("%s: extents cover %d bytes, want %d", path, off, len(want))
+		}
+		// The bytes at the extents are what ntfs-3g reads for the file.
+		if got := readExtents(t, img, ex); !bytes.Equal(got, want) {
+			t.Fatalf("%s: bytes at the extents differ from the file", path)
+		}
+		if got := ntfs3gRead(t, e, img, path[1:]); !bytes.Equal(got, want) {
+			t.Fatalf("%s: ntfs-3g reads other bytes than expected", path)
+		}
+		return ex
+	}
+	check("/big.bin", big)
+	exA := check("/fa.bin", fragA)
+	exB := check("/fb.bin", fragB)
+	t.Logf("fa.bin: %d extents, fb.bin: %d extents", len(exA), len(exB))
+
+	if _, err := m.Extents("/small.txt"); !errors.Is(err, ErrResident) {
+		t.Errorf("resident: %v", err)
+	}
+	if _, err := m.Extents("/cdir/comp.txt"); !errors.Is(err, ErrCompressed) {
+		t.Errorf("compressed: %v", err)
+	}
+	if _, err := m.Extents("/sparse.bin"); !errors.Is(err, ErrSparse) && !errors.Is(err, ErrUninitialized) {
+		t.Errorf("sparse.bin: %v", err)
+	}
+	exF := check("/frag.bin", fragC)
+	t.Logf("frag.bin: %d extents", len(exF))
+	if _, err := m.Extents("/"); err == nil {
+		t.Error("a directory was mapped")
+	}
+	if _, err := m.Extents("/nope"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file: %v", err)
+	}
+	fs.Close()
+
+	// Round trip: overwrite through the extents on the image file, same size.
+	repl := bytes.Repeat([]byte("PATCHED!"), len(big)/8+1)[:len(big)]
+	w, err := os.OpenFile(img, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs2, err := Open(img, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, err := fs2.(ExtentMapper).Extents("/big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range ex {
+		if _, err := w.WriteAt(repl[x.FileOffset:x.FileOffset+x.Length], x.DiskOffset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	fs2.Close()
+	if got := ntfs3gRead(t, e, img, "big.bin"); !bytes.Equal(got, repl) {
+		t.Fatal("ntfs-3g does not read the patched bytes")
+	}
+	fs3, err := Open(img, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs3.Close()
+	if got, err := fs3.ReadFile("/big.bin"); err != nil || !bytes.Equal(got, repl) {
+		t.Fatalf("this package does not read the patched bytes: %v", err)
+	}
+	// The neighbours were not touched.
+	if got, err := fs3.ReadFile("/fa.bin"); err != nil || !bytes.Equal(got, fragA) {
+		t.Fatalf("fa.bin changed: %v", err)
+	}
+}
+
+// The dirty flag: set it in $VOLUME_INFORMATION of a mkntfs image on disk and
+// read it back.
+func TestInterop_Dirty_Gold(t *testing.T) {
+	e := requireNtfs3g(t)
+	img := buildNtfs3gImage(t, e, func(string) {})
+	fs, err := Open(img, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := fs.(*realNTFS)
+	off, ok := r.mftRecordOffset(3)
+	if !ok {
+		t.Fatal("no offset for record 3")
+	}
+	rec := make([]byte, r.boot.mftRecordSize)
+	if _, err := r.f.ReadAt(rec, off); err != nil {
+		t.Fatal(err)
+	}
+	pos := int(binary.LittleEndian.Uint16(rec[0x14:]))
+	flagAt := -1
+	for pos+0x18 <= len(rec) && binary.LittleEndian.Uint32(rec[pos:]) != 0xFFFFFFFF {
+		if binary.LittleEndian.Uint32(rec[pos:]) == attrVolumeInformation {
+			flagAt = pos + int(binary.LittleEndian.Uint16(rec[pos+0x14:])) + 10
+			break
+		}
+		l := int(binary.LittleEndian.Uint32(rec[pos+4:]))
+		if l <= 0 {
+			break
+		}
+		pos += l
+	}
+	if flagAt < 0 || flagAt+2 > 510 { // inside the first sector, clear of the fixup word
+		t.Fatalf("cannot place the flags word (%d)", flagAt)
+	}
+	fs.Close()
+	w, err := os.OpenFile(img, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteAt([]byte{byte(VolumeFlagDirty), 0}, off+int64(flagAt)); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	fs, err = Open(img, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	m := fs.(ExtentMapper)
+	if fl, err := m.VolumeFlags(); err != nil || fl&VolumeFlagDirty == 0 {
+		t.Fatalf("VolumeFlags = %#x, %v", fl, err)
+	}
+	if d, err := m.Dirty(); err != nil || !d {
+		t.Fatalf("Dirty = %v, %v", d, err)
+	}
+}
