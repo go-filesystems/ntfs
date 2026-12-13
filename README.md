@@ -106,7 +106,9 @@ component of the path, and so is an entry its record does not confirm: the
 record's `$FILE_NAME` must name the directory just walked (record and sequence)
 and the entry's name, which also refuses entries left in freed index blocks (the
 index `$BITMAP` is not read) and metadata records named from a user directory.
-The refusal may also hide a live entry of the same name: it fails closed. A run that
+The refusal may also hide a live entry of the same name: it fails closed.
+An extension record reached through `$ATTRIBUTE_LIST` that is freed, reused, or
+does not name its base record (number and sequence) is refused the same way. A run that
 ends past the volume's total-sector count (boot sector 0x28; a zero or absurd
 count refuses every mapping) is refused, so an
 extent never points outside the volume. `$Bitmap` is not cross-checked for
