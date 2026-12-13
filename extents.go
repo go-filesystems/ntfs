@@ -56,8 +56,6 @@ const (
 	VolumeFlagResizeLogFile uint16 = 0x0002
 	// VolumeFlagModifiedByChkdsk is VOLUME_MODIFIED_BY_CHKDSK.
 	VolumeFlagModifiedByChkdsk uint16 = 0x8000
-
-	attrVolumeInformation = 0x70
 )
 
 // Extent is one physically contiguous piece of a file's data: Length bytes of
