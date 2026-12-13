@@ -121,9 +121,15 @@ func TestAttrExtentsRefusals(t *testing.T) {
 	for _, ts := range []uint64{0, 1 << 63} {
 		vol.boot.totalSectors = ts
 		vol.partOffset = 8192
-		if got, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 3})); err == nil {
-			t.Errorf("totalSectors=%#x accepted: %+v", ts, got)
+		if got, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 3})); err == nil || !strings.Contains(err.Error(), "unusable") {
+			t.Errorf("totalSectors=%#x: %+v, %v", ts, got, err)
 		}
+	}
+	// Inside the volume but past the end of the device: still refused.
+	vol.boot.totalSectors = 64 * 8
+	vol.partOffset = 8192
+	if got, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 63})); err == nil || !strings.Contains(err.Error(), "past the end of the image") {
+		t.Errorf("run past the device: %+v, %v", got, err)
 	}
 	// A bogus boot sector.
 	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(0)); err == nil {
