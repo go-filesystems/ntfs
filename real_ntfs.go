@@ -499,6 +499,9 @@ func addCheck(a, b int64) (int64, bool) {
 
 type fileRecord struct {
 	flags uint16
+	// seq is the record's sequence number (header 0x10); a directory entry's
+	// reference carries the value the record had when the entry was written.
+	seq uint16
 	// baseRecord is the base-record number a record claims (header 0x20, low 48
 	// bits); 0 for a base record.
 	baseRecord uint64
@@ -606,7 +609,7 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 	flags := binary.LittleEndian.Uint16(buf[0x16:])
 	firstAttr := binary.LittleEndian.Uint16(buf[0x14:])
 
-	fr := &fileRecord{flags: flags}
+	fr := &fileRecord{flags: flags, seq: binary.LittleEndian.Uint16(buf[0x10:])}
 	if len(buf) >= 0x28 {
 		fr.baseRecord = binary.LittleEndian.Uint64(buf[0x20:]) & 0xFFFFFFFFFFFF
 	}
@@ -1072,6 +1075,8 @@ func namespaceRank(ns byte) int {
 // indexEntry is one parsed INDEX_ENTRY pointing at a child file.
 type indexEntry struct {
 	mftRef uint64
+	// seq is the sequence number half of the on-disk reference (top 16 bits).
+	seq    uint16
 	name   string
 	ns     byte
 	isDir  bool
@@ -1173,7 +1178,8 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 	var out []indexEntry
 	off := firstOff
 	for off+0x10 <= len(buf) {
-		mftRef := binary.LittleEndian.Uint64(buf[off:]) & 0x0000FFFFFFFFFFFF
+		rawRef := binary.LittleEndian.Uint64(buf[off:])
+		mftRef := rawRef & 0x0000FFFFFFFFFFFF
 		entryLen := int(binary.LittleEndian.Uint16(buf[off+0x08:]))
 		keyLen := int(binary.LittleEndian.Uint16(buf[off+0x0A:]))
 		flags := binary.LittleEndian.Uint16(buf[off+0x0C:])
@@ -1202,6 +1208,7 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 					isLinkTag(binary.LittleEndian.Uint32(buf[off+0x10+0x3C:]))
 				out = append(out, indexEntry{
 					mftRef: mftRef,
+					seq:    uint16(rawRef >> 48),
 					name:   fn.name,
 					ns:     fn.namespace,
 					isDir:  fileAttr&0x10000000 != 0,
@@ -1219,6 +1226,14 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 // resolvePath walks an absolute path from the root directory (record 5)
 // and returns the target's MFT record number plus its FILE record.
 func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
+	return r.resolve(p, false)
+}
+
+// resolve is resolvePath; strict adds the checks a caller that WRITES through
+// the result needs: every directory entry's sequence number must equal its
+// record's (ErrStaleReference), and no path may descend into a metadata
+// directory other than the root, such as $Extend (ErrSystemFile).
+func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 	p = normalizePath(p)
 	curNo := uint64(mftRecordRoot)
 	cur, err := r.readFileRecord(curNo)
@@ -1236,11 +1251,15 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if strict && curNo < firstUserRecord && curNo != mftRecordRoot {
+			return 0, nil, fmt.Errorf("%w: %q lies under MFT record %d", ErrSystemFile, p, curNo)
+		}
 		var nextNo uint64
+		var nextSeq uint16
 		found := false
 		for _, e := range entries {
 			if e.name == comp {
-				nextNo = e.mftRef
+				nextNo, nextSeq = e.mftRef, e.seq
 				found = true
 				break
 			}
@@ -1250,7 +1269,7 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 			// match above wins (POSIX-namespace names may differ only by case).
 			for _, e := range entries {
 				if e.name != "." && e.name != "" && r.namesEqual(e.name, comp) {
-					nextNo = e.mftRef
+					nextNo, nextSeq = e.mftRef, e.seq
 					found = true
 					break
 				}
@@ -1263,6 +1282,10 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 		cur, err = r.readFileRecord(curNo)
 		if err != nil {
 			return 0, nil, err
+		}
+		if strict && cur.seq != nextSeq {
+			return 0, nil, fmt.Errorf("%w: %q refers to record %d with sequence %d, the record has %d",
+				ErrStaleReference, p, curNo, nextSeq, cur.seq)
 		}
 	}
 	return curNo, cur, nil

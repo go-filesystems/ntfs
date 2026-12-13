@@ -203,6 +203,7 @@ func indexEntryBytes(mftRef uint64, name string, isDir bool) []byte {
 // point (FILE_ATTRIBUTE_REPARSE_POINT + tag) when c.isLink.
 func indexEntryFor(c indexEntry) []byte {
 	eb := indexEntryBytes(c.mftRef, c.name, c.isDir)
+	binary.LittleEndian.PutUint64(eb[0:], c.mftRef&0x0000FFFFFFFFFFFF|uint64(c.seq)<<48)
 	if c.isLink {
 		binary.LittleEndian.PutUint32(eb[0x10+0x38:], 0x400)
 		binary.LittleEndian.PutUint32(eb[0x10+0x3C:], reparseTagSymlink)

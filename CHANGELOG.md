@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.1
+
+- `Extents` compares each directory entry's MFT sequence number with its
+  record's and refuses a mismatch (a reused record) with the new
+  `ErrStaleReference`, returning no extents.
+- `Extents` refuses every path below `/$Extend` with `ErrSystemFile`.
+
 ## v0.7.0
 
 - Add `ExtentMapper` (`Extents`, `VolumeFlags`, `Dirty`) on the fs returned by

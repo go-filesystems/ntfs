@@ -531,3 +531,95 @@ func TestVolumeFlagsOnSyntheticImage(t *testing.T) {
 		t.Error("a corrupt record 3 was read")
 	}
 }
+
+// dirImage rewrites the directory records of the synthetic image so that each
+// lists the given children, and returns the image.
+func dirImage(t *testing.T, root, dir []indexEntry) []byte {
+	t.Helper()
+	img := buildSeedImage(t)
+	put := func(rec int, name string, kids []indexEntry) {
+		var ab attrBuilder
+		ab.addResident(attrStandardInformation, "", stdInfo())
+		ab.addResident(attrFileName, "", fileNameAttrBody(tRecRoot, name, true))
+		ab.addResident(attrIndexRoot, "$I30", indexRootBody(kids))
+		off := int64(tMFTCluster)*tClusterSize + int64(rec)*tMFTRecordSize
+		copy(img[off:], buildFileRecord(true, ab.finish()))
+	}
+	put(tRecRoot, ".", root)
+	put(tRecDir, "dir", dir)
+	return img
+}
+
+func setRecordSeq(img []byte, rec int, seq uint16) {
+	off := int64(tMFTCluster)*tClusterSize + int64(rec)*tMFTRecordSize
+	binary.LittleEndian.PutUint16(img[off+0x10:], seq)
+}
+
+func openImage(t *testing.T, img []byte) *realNTFS {
+	t.Helper()
+	r, err := openRealNTFS(nopReaderAt(img), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A directory entry whose sequence number differs from its record's names a
+// record that was freed and reused: mapping it would hand a WRITING caller
+// another file's clusters. Every component of the path is checked.
+func TestExtentsRefuseAStaleReference(t *testing.T) {
+	root := []indexEntry{{mftRef: tRecHello, name: "hello.txt"}, {mftRef: tRecDir, seq: 3, name: "dir", isDir: true}}
+	dir := []indexEntry{{mftRef: tRecBig, seq: 9, name: "big.bin"}}
+
+	good := dirImage(t, root, dir)
+	setRecordSeq(good, tRecDir, 3)
+	setRecordSeq(good, tRecBig, 9)
+	if ex, err := openImage(t, good).Extents("/dir/big.bin"); err != nil || len(ex) == 0 {
+		t.Fatalf("matching sequence numbers: %v, %v", ex, err)
+	}
+
+	for name, mut := range map[string]func([]byte){
+		"file reused": func(img []byte) { setRecordSeq(img, tRecBig, 10) },
+		"dir reused":  func(img []byte) { setRecordSeq(img, tRecDir, 4) },
+	} {
+		img := dirImage(t, root, dir)
+		setRecordSeq(img, tRecDir, 3)
+		setRecordSeq(img, tRecBig, 9)
+		mut(img)
+		r := openImage(t, img)
+		ex, err := r.Extents("/dir/big.bin")
+		if !errors.Is(err, ErrStaleReference) {
+			t.Errorf("%s: want ErrStaleReference, got %v", name, err)
+		}
+		if ex != nil {
+			t.Errorf("%s: extents returned with the refusal: %+v", name, ex)
+		}
+		// Reading is unaffected: only the writing-oriented API is strict.
+		if _, err := r.ReadFile("/dir/big.bin"); err != nil {
+			t.Errorf("%s: ReadFile: %v", name, err)
+		}
+	}
+}
+
+// Children of $Extend (record 11) are metadata whatever their own record
+// number; Extents refuses the path while ReadFile still serves it.
+func TestExtentsRefuseExtendChildren(t *testing.T) {
+	root := []indexEntry{{mftRef: 11, name: "$Extend", isDir: true}}
+	dir := []indexEntry{{mftRef: tRecBig, name: "big.bin"}}
+	img := dirImage(t, root, dir)
+	// Make record 11 the directory listing big.bin: reuse the dir record body.
+	src := int64(tMFTCluster)*tClusterSize + int64(tRecDir)*tMFTRecordSize
+	dst := int64(tMFTCluster)*tClusterSize + 11*tMFTRecordSize
+	copy(img[dst:dst+tMFTRecordSize], img[src:src+tMFTRecordSize])
+	r := openImage(t, img)
+	ex, err := r.Extents("/$Extend/big.bin")
+	if !errors.Is(err, ErrSystemFile) || ex != nil {
+		t.Errorf("want ErrSystemFile and no extents, got %+v, %v", ex, err)
+	}
+	if _, err := r.ReadFile("/$Extend/big.bin"); err != nil {
+		t.Errorf("ReadFile through $Extend: %v", err)
+	}
+	if _, err := r.Extents("/$Extend"); !errors.Is(err, ErrSystemFile) {
+		t.Errorf("$Extend itself: %v", err)
+	}
+}

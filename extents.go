@@ -49,6 +49,11 @@ var (
 // fixups and the allocation bookkeeping.
 var ErrSystemFile = errors.New("ntfs: NTFS metadata file; refused")
 
+// ErrStaleReference: a directory entry on the path names an MFT record whose
+// sequence number differs from the one in the reference, so the record was
+// freed and reused since the entry was written and would map ANOTHER file.
+var ErrStaleReference = errors.New("ntfs: directory entry refers to a reused MFT record (stale sequence number); refused")
+
 // firstUserRecord is the first MFT record number that is not reserved for
 // NTFS metadata.
 const firstUserRecord = 16
@@ -113,7 +118,7 @@ var _ ExtentMapper = (*realNTFS)(nil)
 
 // Extents implements ExtentMapper.
 func (r *realNTFS) Extents(p string) ([]Extent, error) {
-	rec, fr, err := r.resolvePath(p)
+	rec, fr, err := r.resolve(p, true)
 	if err != nil {
 		return nil, err
 	}
