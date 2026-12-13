@@ -105,9 +105,16 @@ func TestAttrExtentsRefusals(t *testing.T) {
 	if got, err := vol.attrExtents(nonRes(8192, dataRun{lengthClusters: 2, startCluster: 9})); err == nil {
 		t.Errorf("run straddling the volume end accepted: %+v", got)
 	}
-	vol.boot.totalSectors = 1 << 63
+	for _, ts := range []uint64{1 << 63, 1 << 61} { // > 2^62; and a product that overflows
+		vol.boot.totalSectors = ts
+		if _, ok := vol.volumeEnd(); ok {
+			t.Errorf("an absurd total-sector count %#x was believed", ts)
+		}
+	}
+	vol.boot.totalSectors = 1 << 20
+	vol.partOffset = 1<<63 - 100 // the sum overflows
 	if _, ok := vol.volumeEnd(); ok {
-		t.Error("an absurd total-sector count was believed")
+		t.Error("an overflowing volume end was believed")
 	}
 	// A bogus boot sector.
 	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(0)); err == nil {
