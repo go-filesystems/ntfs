@@ -653,6 +653,9 @@ func TestExtentsRefuseExtendChildren(t *testing.T) {
 // sequence; a freed extension record still naming its old base would splice
 // stale runs into a file a caller writes to.
 func TestExtentsRefuseAStaleExtensionRecord(t *testing.T) {
+	// Distinct nonzero sequences, so that swapping the base's sequence for the
+	// extension's (or the reverse) in a comparison is visible.
+	const baseSeq, extSeq = 3, 5
 	build := func(t *testing.T, listSeq, baseListSeq uint64, mut func(rec25 []byte)) ExtentMapper {
 		t.Helper()
 		frag0 := bytes.Repeat([]byte{0xA1}, tClusterSize)
@@ -661,8 +664,11 @@ func TestExtentsRefuseAStaleExtensionRecord(t *testing.T) {
 		ent := attrListEntryBytes(attrData, "", 1, 25, 3)
 		binary.LittleEndian.PutUint64(ent[0x10:], 25|listSeq<<48)
 		var list bytes.Buffer
-		list.Write(attrListEntryBytes(attrStandardInformation, "", 0, 24, 0))
-		list.Write(attrListEntryBytes(attrFileName, "", 0, 24, 1))
+		for i, typ := range []uint32{attrStandardInformation, attrFileName} {
+			e := attrListEntryBytes(typ, "", 0, 24, uint16(i))
+			binary.LittleEndian.PutUint64(e[0x10:], 24|baseListSeq<<48)
+			list.Write(e)
+		}
 		own := attrListEntryBytes(attrData, "", 0, 24, 2)
 		binary.LittleEndian.PutUint64(own[0x10:], 24|baseListSeq<<48)
 		list.Write(own)
@@ -675,11 +681,14 @@ func TestExtentsRefuseAStaleExtensionRecord(t *testing.T) {
 		var ext attrBuilder
 		ext.addNonResidentEx(attrData, "", total, encodeRunlist([]trun{{length: 1, lcn: 151}}), 0, 0, 1)
 		rec25 := buildFileRecord(false, ext.finish())
-		binary.LittleEndian.PutUint64(rec25[0x20:], 24)
+		binary.LittleEndian.PutUint16(rec25[0x10:], extSeq)
+		binary.LittleEndian.PutUint64(rec25[0x20:], 24|uint64(baseSeq)<<48)
 		mut(rec25)
+		rec24 := buildFileRecord(false, base.finish())
+		binary.LittleEndian.PutUint16(rec24[0x10:], baseSeq)
 		img := assemble(t, 256,
-			map[int][]byte{24: buildFileRecord(false, base.finish()), 25: rec25},
-			[]indexEntry{{mftRef: 24, name: "split.bin"}},
+			map[int][]byte{24: rec24, 25: rec25},
+			[]indexEntry{{mftRef: 24, seq: baseSeq, name: "split.bin"}},
 			map[int64][]byte{150: frag0, 151: frag1})
 		fs, err := Open(img, 0)
 		if err != nil {
@@ -691,18 +700,19 @@ func TestExtentsRefuseAStaleExtensionRecord(t *testing.T) {
 		return rn
 	}
 	none := func([]byte) {}
-	if ex, err := build(t, 0, 0, none).Extents("/split.bin"); err != nil || len(ex) != 1 || ex[0].Length != 2*tClusterSize {
+	if ex, err := build(t, extSeq, baseSeq, none).Extents("/split.bin"); err != nil || len(ex) != 1 || ex[0].Length != 2*tClusterSize {
 		t.Fatalf("consistent extension record: %+v, %v", ex, err)
 	}
 	for name, c := range map[string]struct {
 		listSeq, baseListSeq uint64
 		mut                  func([]byte)
 	}{
-		"freed":                 {0, 0, func(b []byte) { binary.LittleEndian.PutUint16(b[0x16:], 0) }},
-		"reused (record)":       {0, 0, func(b []byte) { binary.LittleEndian.PutUint16(b[0x10:], 5) }},
-		"stale list entry":      {7, 0, none},
-		"stale base list entry": {0, 7, none},
-		"base seq mismatch":     {0, 0, func(b []byte) { binary.LittleEndian.PutUint64(b[0x20:], 24|uint64(9)<<48) }},
+		"freed":                 {extSeq, baseSeq, func(b []byte) { binary.LittleEndian.PutUint16(b[0x16:], 0) }},
+		"reused (record)":       {extSeq, baseSeq, func(b []byte) { binary.LittleEndian.PutUint16(b[0x10:], 9) }},
+		"stale list entry":      {7, baseSeq, none},
+		"stale base list entry": {extSeq, 7, none},
+		"base seq mismatch":     {extSeq, baseSeq, func(b []byte) { binary.LittleEndian.PutUint64(b[0x20:], 24|uint64(9)<<48) }},
+		"base ref no sequence":  {extSeq, baseSeq, func(b []byte) { binary.LittleEndian.PutUint64(b[0x20:], 24) }},
 	} {
 		ex, err := build(t, c.listSeq, c.baseListSeq, c.mut).Extents("/split.bin")
 		if !errors.Is(err, ErrStaleReference) || ex != nil {
