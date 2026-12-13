@@ -18,6 +18,10 @@ Implementation details:
 	implement the full NTFS on-disk format. Use a real NTFS implementation for
 	full compatibility or integration tests.
 
+**`Format` does not create NTFS.** It writes the private `NTFSIMG1` mock, which
+no other tool (Windows, ntfs-3g, `ntfsfix`) can mount. Use `mkntfs` for a real
+volume; `Open` then reads it read-only.
+
 `Open` sniffs the boot sector: genuine NTFS volumes are handed to a read-only
 on-disk reader (`real_ntfs.go` / `real_ntfs_features.go`) that parses real
 structures straight off disk; the custom `NTFSIMG1` blob format keeps using the
@@ -48,11 +52,13 @@ legacy read/write code path.
 | LZNT1 compression | ✅ | Per-compression-unit decode; validated byte-exact vs ntfs-3g |
 | Sparse files | ✅ | Sparse runs read back as zeroes |
 | Named data streams (ADS) | ✅ | `StreamReader`: `ListStreams` / `ReadStream` |
-| Symlinks / junctions | ✅ | `$REPARSE_POINT` (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`) and ntfs-3g `IntxLNK`; `ReadLink` |
+| Symlinks / junctions | ✅ | `$REPARSE_POINT` (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`) and ntfs-3g `IntxLNK`; `ReadLink`. `Stat` reports mode `0o120777` and `ListDir` type 7 for the reparse kinds (not yet for `IntxLNK`) |
 | `$ATTRIBUTE_LIST` (spanning records) | ✅ | Extension records stitched; split runlists merged by VCN |
 | Volume label | ✅ | `Label` reads `$VOLUME_NAME` |
 | Timestamps | ✅ | `filesystem.TimesReader`: creation, modification, MFT-change and access as 100 ns FILETIMEs (UTC) from `$STANDARD_INFORMATION`, `$FILE_NAME` only as fallback; 0 / out-of-range stays unrecorded. Not on the NTFSIMG1 mock |
-| Write path | ⚠️ No | Read-only reader; mutating methods return an error |
+| Case-insensitive lookup | ✅ | Names compare through the volume's `$UpCase` (MFT record 10, exactly 128 KiB, else Unicode upper-casing); an exact match wins |
+| Dirty volume | ✅ | `ntfs.DirtyReporter.VolumeDirty()` reads `VOLUME_IS_DIRTY`; `$LogFile` is never replayed, so a dirty volume may read stale |
+| Write path | ⚠️ No | Read-only reader; every mutator returns a `*ntfs.ReadOnlyError` (`errors.Is(err, ntfs.ErrReadOnlyVolume)`) |
 | EFS-encrypted data | ⚠️ No | Not decodable without the user's keys (clear error) |
 
 Named streams are read through the package's `StreamReader` capability:
@@ -125,7 +131,9 @@ in `bombs_test.go`.
 
 ## Future improvements
 
-- Add more NTFS metadata (timestamps, inodes, ACLs) for better compatibility.
+- Real NTFS writes (one tracked issue per write group), a real `mkntfs`
+	equivalent, security descriptors (`$Secure`), WOF-compressed data, `$LogFile`
+	replay. Timestamps are already read (`TimesReader`).
 
 ## Implements
 

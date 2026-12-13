@@ -326,13 +326,12 @@ func TestHarden_readRuns_startOverflow(t *testing.T) {
 	}
 }
 
-// TestHarden_applyFixup_smallSector covers H4 in applyFixup: a sector that
-// ends before its own trailing word must error, not panic.
+// TestHarden_applyFixup_smallSector: a buffer that is not a whole number of
+// 512-byte sectors must error, not panic.
 func TestHarden_applyFixup_smallSector(t *testing.T) {
 	buf := make([]byte, 64)
-	// usaCount=2 => one sector; bytesPerSector=1 => sectorEnd=1 < 2.
-	if err := applyFixup(buf, 0x08, 2, 1); err == nil {
-		t.Error("applyFixup(bytesPerSector=1): expected error")
+	if err := applyFixup(buf, 0x08, 2); err == nil {
+		t.Error("applyFixup(64-byte buffer): expected error")
 	}
 }
 

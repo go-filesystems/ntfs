@@ -690,9 +690,14 @@ func (fs *ntfsFS) Layout() []FileLayout {
 	return out
 }
 
-// Format creates a fresh NTFS-like image at path with the given size.
+// FormatConfig configures Format.
 type FormatConfig struct{ Label string }
 
+// Format creates a fresh image at path with the given size.
+//
+// The image is NOT real NTFS: it is the private NTFSIMG1 mock format of this
+// package, which Windows, ntfs-3g and every other NTFS tool will refuse. Use
+// mkntfs to make a real volume; Open reads such a volume read-only.
 func Format(path string, sizeBytes int64, cfg FormatConfig) (filesystem.Filesystem, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
