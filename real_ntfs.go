@@ -499,6 +499,9 @@ func addCheck(a, b int64) (int64, bool) {
 
 type fileRecord struct {
 	flags uint16
+	// seq is the record's sequence number (header 0x10); a directory entry's
+	// reference carries the value the record had when the entry was written.
+	seq uint16
 	// baseRecord is the base-record number a record claims (header 0x20, low 48
 	// bits); 0 for a base record.
 	baseRecord uint64
@@ -606,7 +609,7 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 	flags := binary.LittleEndian.Uint16(buf[0x16:])
 	firstAttr := binary.LittleEndian.Uint16(buf[0x14:])
 
-	fr := &fileRecord{flags: flags}
+	fr := &fileRecord{flags: flags, seq: binary.LittleEndian.Uint16(buf[0x10:])}
 	if len(buf) >= 0x28 {
 		fr.baseRecord = binary.LittleEndian.Uint64(buf[0x20:]) & 0xFFFFFFFFFFFF
 	}
@@ -1033,6 +1036,8 @@ func (r *realNTFS) dataBytes(fr *fileRecord) ([]byte, bool, error) {
 
 type fileNameAttr struct {
 	parentRef uint64 // low 48 bits are the parent MFT record number
+	// parentSeq is the sequence number half of the parent reference.
+	parentSeq uint16
 	name      string
 	namespace byte
 }
@@ -1043,7 +1048,9 @@ func parseFileName(b []byte) (fileNameAttr, error) {
 	if len(b) < 0x42 {
 		return fn, fmt.Errorf("ntfs: short $FILE_NAME")
 	}
-	fn.parentRef = binary.LittleEndian.Uint64(b[0:]) & 0x0000FFFFFFFFFFFF
+	rawParent := binary.LittleEndian.Uint64(b[0:])
+	fn.parentRef = rawParent & 0x0000FFFFFFFFFFFF
+	fn.parentSeq = uint16(rawParent >> 48)
 	nameLen := int(b[0x40])
 	fn.namespace = b[0x41]
 	start := 0x42
@@ -1067,11 +1074,32 @@ func namespaceRank(ns byte) int {
 	}
 }
 
+// namedIn reports whether one of the record's resident $FILE_NAME attributes
+// places it under the directory (record number and sequence) with that name.
+func (fr *fileRecord) namedIn(parentNo uint64, parentSeq uint16, name string) bool {
+	for i := range fr.attrs {
+		a := &fr.attrs[i]
+		if a.typeCode != attrFileName || a.nonResident {
+			continue
+		}
+		fn, err := parseFileName(a.residentData)
+		if err != nil {
+			continue
+		}
+		if fn.parentRef == parentNo && fn.parentSeq == parentSeq && fn.name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- directory index ----
 
 // indexEntry is one parsed INDEX_ENTRY pointing at a child file.
 type indexEntry struct {
 	mftRef uint64
+	// seq is the sequence number half of the on-disk reference (top 16 bits).
+	seq    uint16
 	name   string
 	ns     byte
 	isDir  bool
@@ -1173,7 +1201,8 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 	var out []indexEntry
 	off := firstOff
 	for off+0x10 <= len(buf) {
-		mftRef := binary.LittleEndian.Uint64(buf[off:]) & 0x0000FFFFFFFFFFFF
+		rawRef := binary.LittleEndian.Uint64(buf[off:])
+		mftRef := rawRef & 0x0000FFFFFFFFFFFF
 		entryLen := int(binary.LittleEndian.Uint16(buf[off+0x08:]))
 		keyLen := int(binary.LittleEndian.Uint16(buf[off+0x0A:]))
 		flags := binary.LittleEndian.Uint16(buf[off+0x0C:])
@@ -1202,6 +1231,7 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 					isLinkTag(binary.LittleEndian.Uint32(buf[off+0x10+0x3C:]))
 				out = append(out, indexEntry{
 					mftRef: mftRef,
+					seq:    uint16(rawRef >> 48),
 					name:   fn.name,
 					ns:     fn.namespace,
 					isDir:  fileAttr&0x10000000 != 0,
@@ -1219,6 +1249,14 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 // resolvePath walks an absolute path from the root directory (record 5)
 // and returns the target's MFT record number plus its FILE record.
 func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
+	return r.resolve(p, false)
+}
+
+// resolve is resolvePath; strict adds the checks a caller that WRITES through
+// the result needs: every directory entry's sequence number must equal its
+// record's (ErrStaleReference), and no path may descend into a metadata
+// directory other than the root, such as $Extend (ErrSystemFile).
+func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 	p = normalizePath(p)
 	curNo := uint64(mftRecordRoot)
 	cur, err := r.readFileRecord(curNo)
@@ -1236,11 +1274,16 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if strict && curNo < firstUserRecord && curNo != mftRecordRoot {
+			return 0, nil, fmt.Errorf("%w: %q lies under MFT record %d", ErrSystemFile, p, curNo)
+		}
 		var nextNo uint64
+		var nextSeq uint16
+		var nextName string
 		found := false
 		for _, e := range entries {
 			if e.name == comp {
-				nextNo = e.mftRef
+				nextNo, nextSeq, nextName = e.mftRef, e.seq, e.name
 				found = true
 				break
 			}
@@ -1250,7 +1293,7 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 			// match above wins (POSIX-namespace names may differ only by case).
 			for _, e := range entries {
 				if e.name != "." && e.name != "" && r.namesEqual(e.name, comp) {
-					nextNo = e.mftRef
+					nextNo, nextSeq, nextName = e.mftRef, e.seq, e.name
 					found = true
 					break
 				}
@@ -1259,10 +1302,24 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 		if !found {
 			return 0, nil, fmt.Errorf("ntfs: %q not found: %w", p, iofs.ErrNotExist)
 		}
+		parentNo, parentSeq := curNo, cur.seq
 		curNo = nextNo
 		cur, err = r.readFileRecord(curNo)
 		if err != nil {
 			return 0, nil, err
+		}
+		if strict && cur.seq != nextSeq {
+			return 0, nil, fmt.Errorf("%w: %q refers to record %d with sequence %d, the record has %d",
+				ErrStaleReference, p, curNo, nextSeq, cur.seq)
+		}
+		// Back-check: the record must itself say it is called nextName inside
+		// the directory just left. This refuses an entry left in a freed index
+		// block (the record was renamed or moved since), an entry cross-linked
+		// to another directory's file, and a user directory naming a metadata
+		// record such as $UsnJrnl, whose parent is $Extend.
+		if strict && !cur.namedIn(parentNo, parentSeq, nextName) {
+			return 0, nil, fmt.Errorf("%w: record %d is not named %q in directory record %d",
+				ErrStaleReference, curNo, nextName, parentNo)
 		}
 	}
 	return curNo, cur, nil

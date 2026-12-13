@@ -99,7 +99,14 @@ testable with `errors.Is`: `ErrResident` (data lives in the MFT record),
 `ErrUninitialized` (initialized size below data size), `ErrIncomplete`
 (attribute-list span not resolvable); more than 2^20 extents wraps
 `ErrTooLarge`. The NTFS metadata files (MFT records below 16: `$MFT`,
-`$LogFile`, `$Bitmap`, ...) are refused with `ErrSystemFile`, and a run that
+`$LogFile`, `$Bitmap`, ...) and every path below `/$Extend` are refused with
+`ErrSystemFile`. A directory entry whose sequence number differs from its
+MFT record's (a reused record) is refused with `ErrStaleReference`, for every
+component of the path, and so is an entry its record does not confirm: the
+record's `$FILE_NAME` must name the directory just walked (record and sequence)
+and the entry's name, which also refuses entries left in freed index blocks (the
+index `$BITMAP` is not read) and metadata records named from a user directory.
+The refusal may also hide a live entry of the same name: it fails closed. A run that
 ends past the volume's total-sector count (boot sector 0x28; a zero or absurd
 count refuses every mapping) is refused, so an
 extent never points outside the volume. `$Bitmap` is not cross-checked for
