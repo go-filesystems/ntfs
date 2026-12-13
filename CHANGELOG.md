@@ -5,6 +5,10 @@
 - `Extents` compares each directory entry's MFT sequence number with its
   record's and refuses a mismatch (a reused record) with the new
   `ErrStaleReference`, returning no extents.
+- `Extents` also requires the entry's record to carry a `$FILE_NAME` naming the
+  directory just walked (record and sequence) and the entry's name, else
+  `ErrStaleReference`: refuses stale entries in freed index blocks, cross-linked
+  entries and user entries naming metadata records such as `$UsnJrnl`.
 - `Extents` refuses every path below `/$Extend` with `ErrSystemFile`.
 
 ## v0.7.0

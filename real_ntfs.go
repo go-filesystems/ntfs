@@ -1036,6 +1036,8 @@ func (r *realNTFS) dataBytes(fr *fileRecord) ([]byte, bool, error) {
 
 type fileNameAttr struct {
 	parentRef uint64 // low 48 bits are the parent MFT record number
+	// parentSeq is the sequence number half of the parent reference.
+	parentSeq uint16
 	name      string
 	namespace byte
 }
@@ -1046,7 +1048,9 @@ func parseFileName(b []byte) (fileNameAttr, error) {
 	if len(b) < 0x42 {
 		return fn, fmt.Errorf("ntfs: short $FILE_NAME")
 	}
-	fn.parentRef = binary.LittleEndian.Uint64(b[0:]) & 0x0000FFFFFFFFFFFF
+	rawParent := binary.LittleEndian.Uint64(b[0:])
+	fn.parentRef = rawParent & 0x0000FFFFFFFFFFFF
+	fn.parentSeq = uint16(rawParent >> 48)
 	nameLen := int(b[0x40])
 	fn.namespace = b[0x41]
 	start := 0x42
@@ -1068,6 +1072,25 @@ func namespaceRank(ns byte) int {
 	default:
 		return 1
 	}
+}
+
+// namedIn reports whether one of the record's resident $FILE_NAME attributes
+// places it under the directory (record number and sequence) with that name.
+func (fr *fileRecord) namedIn(parentNo uint64, parentSeq uint16, name string) bool {
+	for i := range fr.attrs {
+		a := &fr.attrs[i]
+		if a.typeCode != attrFileName || a.nonResident {
+			continue
+		}
+		fn, err := parseFileName(a.residentData)
+		if err != nil {
+			continue
+		}
+		if fn.parentRef == parentNo && fn.parentSeq == parentSeq && fn.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- directory index ----
@@ -1256,10 +1279,11 @@ func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 		}
 		var nextNo uint64
 		var nextSeq uint16
+		var nextName string
 		found := false
 		for _, e := range entries {
 			if e.name == comp {
-				nextNo, nextSeq = e.mftRef, e.seq
+				nextNo, nextSeq, nextName = e.mftRef, e.seq, e.name
 				found = true
 				break
 			}
@@ -1269,7 +1293,7 @@ func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 			// match above wins (POSIX-namespace names may differ only by case).
 			for _, e := range entries {
 				if e.name != "." && e.name != "" && r.namesEqual(e.name, comp) {
-					nextNo, nextSeq = e.mftRef, e.seq
+					nextNo, nextSeq, nextName = e.mftRef, e.seq, e.name
 					found = true
 					break
 				}
@@ -1278,6 +1302,7 @@ func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 		if !found {
 			return 0, nil, fmt.Errorf("ntfs: %q not found: %w", p, iofs.ErrNotExist)
 		}
+		parentNo, parentSeq := curNo, cur.seq
 		curNo = nextNo
 		cur, err = r.readFileRecord(curNo)
 		if err != nil {
@@ -1286,6 +1311,15 @@ func (r *realNTFS) resolve(p string, strict bool) (uint64, *fileRecord, error) {
 		if strict && cur.seq != nextSeq {
 			return 0, nil, fmt.Errorf("%w: %q refers to record %d with sequence %d, the record has %d",
 				ErrStaleReference, p, curNo, nextSeq, cur.seq)
+		}
+		// Back-check: the record must itself say it is called nextName inside
+		// the directory just left. This refuses an entry left in a freed index
+		// block (the record was renamed or moved since), an entry cross-linked
+		// to another directory's file, and a user directory naming a metadata
+		// record such as $UsnJrnl, whose parent is $Extend.
+		if strict && !cur.namedIn(parentNo, parentSeq, nextName) {
+			return 0, nil, fmt.Errorf("%w: record %d is not named %q in directory record %d",
+				ErrStaleReference, curNo, nextName, parentNo)
 		}
 	}
 	return curNo, cur, nil

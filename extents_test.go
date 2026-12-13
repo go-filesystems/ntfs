@@ -537,17 +537,40 @@ func TestVolumeFlagsOnSyntheticImage(t *testing.T) {
 func dirImage(t *testing.T, root, dir []indexEntry) []byte {
 	t.Helper()
 	img := buildSeedImage(t)
-	put := func(rec int, name string, kids []indexEntry) {
-		var ab attrBuilder
-		ab.addResident(attrStandardInformation, "", stdInfo())
-		ab.addResident(attrFileName, "", fileNameAttrBody(tRecRoot, name, true))
-		ab.addResident(attrIndexRoot, "$I30", indexRootBody(kids))
-		off := int64(tMFTCluster)*tClusterSize + int64(rec)*tMFTRecordSize
-		copy(img[off:], buildFileRecord(true, ab.finish()))
-	}
-	put(tRecRoot, ".", root)
-	put(tRecDir, "dir", dir)
+	putDir(img, tRecRoot, tRecRoot, ".", root)
+	putDir(img, tRecDir, tRecRoot, "dir", dir)
 	return img
+}
+
+// putDir writes record rec as a directory called name under record parent.
+func putDir(img []byte, rec int, parent uint64, name string, kids []indexEntry) {
+	var ab attrBuilder
+	ab.addResident(attrStandardInformation, "", stdInfo())
+	ab.addResident(attrFileName, "", fileNameAttrBody(parent, name, true))
+	ab.addResident(attrIndexRoot, "$I30", indexRootBody(kids))
+	off := int64(tMFTCluster)*tClusterSize + int64(rec)*tMFTRecordSize
+	copy(img[off:], buildFileRecord(true, ab.finish()))
+}
+
+// setParent rewrites the parent reference (record number and sequence in the
+// top 16 bits) of the first resident $FILE_NAME of record rec.
+func setParent(t *testing.T, img []byte, rec int, parentRef uint64) {
+	t.Helper()
+	base := int64(tMFTCluster)*tClusterSize + int64(rec)*tMFTRecordSize
+	off := base + int64(binary.LittleEndian.Uint16(img[base+0x14:]))
+	for {
+		typ := binary.LittleEndian.Uint32(img[off:])
+		if typ == attrFileName {
+			content := off + int64(binary.LittleEndian.Uint16(img[off+0x14:]))
+			binary.LittleEndian.PutUint64(img[content:], parentRef)
+			return
+		}
+		ln := int64(binary.LittleEndian.Uint32(img[off+4:]))
+		if typ == 0xFFFFFFFF || ln == 0 {
+			t.Fatalf("record %d has no $FILE_NAME", rec)
+		}
+		off += ln
+	}
 }
 
 func setRecordSeq(img []byte, rec int, seq uint16) {
@@ -574,6 +597,8 @@ func TestExtentsRefuseAStaleReference(t *testing.T) {
 	good := dirImage(t, root, dir)
 	setRecordSeq(good, tRecDir, 3)
 	setRecordSeq(good, tRecBig, 9)
+	setParent(t, good, tRecDir, tRecRoot)
+	setParent(t, good, tRecBig, uint64(3)<<48|tRecDir)
 	if ex, err := openImage(t, good).Extents("/dir/big.bin"); err != nil || len(ex) == 0 {
 		t.Fatalf("matching sequence numbers: %v, %v", ex, err)
 	}
@@ -585,6 +610,7 @@ func TestExtentsRefuseAStaleReference(t *testing.T) {
 		img := dirImage(t, root, dir)
 		setRecordSeq(img, tRecDir, 3)
 		setRecordSeq(img, tRecBig, 9)
+		setParent(t, img, tRecBig, uint64(3)<<48|tRecDir)
 		mut(img)
 		r := openImage(t, img)
 		ex, err := r.Extents("/dir/big.bin")
@@ -607,10 +633,8 @@ func TestExtentsRefuseExtendChildren(t *testing.T) {
 	root := []indexEntry{{mftRef: 11, name: "$Extend", isDir: true}}
 	dir := []indexEntry{{mftRef: tRecBig, name: "big.bin"}}
 	img := dirImage(t, root, dir)
-	// Make record 11 the directory listing big.bin: reuse the dir record body.
-	src := int64(tMFTCluster)*tClusterSize + int64(tRecDir)*tMFTRecordSize
-	dst := int64(tMFTCluster)*tClusterSize + 11*tMFTRecordSize
-	copy(img[dst:dst+tMFTRecordSize], img[src:src+tMFTRecordSize])
+	// Record 11 is the directory $Extend listing big.bin.
+	putDir(img, 11, tRecRoot, "$Extend", dir)
 	r := openImage(t, img)
 	ex, err := r.Extents("/$Extend/big.bin")
 	if !errors.Is(err, ErrSystemFile) || ex != nil {
@@ -621,5 +645,34 @@ func TestExtentsRefuseExtendChildren(t *testing.T) {
 	}
 	if _, err := r.Extents("/$Extend"); !errors.Is(err, ErrSystemFile) {
 		t.Errorf("$Extend itself: %v", err)
+	}
+}
+
+// An entry the record does not confirm is refused: the record's own $FILE_NAME
+// must name the directory just walked and the entry's name. This is what an
+// entry left in a freed index block looks like after the file was renamed or
+// moved, and what a user directory naming a metadata record looks like (the
+// parent is $Extend). The refusal returns no extents; ReadFile is unaffected.
+func TestExtentsRefuseAnEntryTheRecordDoesNotConfirm(t *testing.T) {
+	root := []indexEntry{{mftRef: tRecDir, name: "dir", isDir: true}}
+	for name, c := range map[string]struct {
+		entry  string
+		parent uint64
+	}{
+		"renamed since":     {"old.bin", tRecDir},
+		"moved elsewhere":   {"big.bin", tRecRoot},
+		"parent is $Extend": {"big.bin", 11},
+		"parent reused":     {"big.bin", uint64(1)<<48 | tRecDir},
+	} {
+		img := dirImage(t, root, []indexEntry{{mftRef: tRecBig, name: c.entry}})
+		setParent(t, img, tRecBig, c.parent)
+		r := openImage(t, img)
+		ex, err := r.Extents("/dir/" + c.entry)
+		if !errors.Is(err, ErrStaleReference) || ex != nil {
+			t.Errorf("%s: want ErrStaleReference and no extents, got %+v, %v", name, ex, err)
+		}
+		if _, err := r.ReadFile("/dir/" + c.entry); err != nil {
+			t.Errorf("%s: ReadFile: %v", name, err)
+		}
 	}
 }
