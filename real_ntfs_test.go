@@ -297,6 +297,7 @@ func buildSyntheticNTFS(t testing.TB, path string) {
 	copy(bs[3:], "NTFS    ")
 	binary.LittleEndian.PutUint16(bs[0x0B:], tBytesPerSector)
 	bs[0x0D] = tSecPerCluster
+	binary.LittleEndian.PutUint64(bs[0x28:], totalClusters*tSecPerCluster) // total sectors
 	binary.LittleEndian.PutUint64(bs[0x30:], tMFTCluster)
 	negTen := int8(-10)
 	bs[0x40] = byte(negTen) // 2^10 = 1024-byte MFT records

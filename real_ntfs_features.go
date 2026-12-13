@@ -471,6 +471,7 @@ func (r *realNTFS) resolveAttributes(baseRecNo uint64, fr *fileRecord) error {
 	// Gather every extension record the list points at (other than the base
 	// record, whose attributes we already hold), bounded for safety.
 	extRecs := map[uint64]*fileRecord{baseRecNo: fr}
+	var order []uint64
 	for _, e := range entries {
 		if _, have := extRecs[e.baseRef]; have {
 			continue
@@ -482,13 +483,20 @@ func (r *realNTFS) resolveAttributes(baseRecNo uint64, fr *fileRecord) error {
 		if err != nil {
 			return fmt.Errorf("ntfs: attribute-list extension record %d: %w", e.baseRef, err)
 		}
+		// An extension record must name this record as its base; otherwise a
+		// forged list could splice another file's (or $MFT's) runs into this one.
+		if rec.baseRecord != baseRecNo {
+			return fmt.Errorf("ntfs: attribute-list extension record %d belongs to base record %d, not %d", e.baseRef, rec.baseRecord, baseRecNo)
+		}
 		extRecs[e.baseRef] = rec
+		order = append(order, e.baseRef)
 	}
 
-	// Collect all attribute fragments from every gathered record.
-	var all []attribute
-	for _, rec := range extRecs {
-		all = append(all, rec.attrs...)
+	// Collect all attribute fragments from every gathered record, in list order
+	// so the result does not depend on map iteration.
+	all := append([]attribute(nil), fr.attrs...)
+	for _, n := range order {
+		all = append(all, extRecs[n].attrs...)
 	}
 	fr.attrs = mergeAttributes(all)
 	return nil

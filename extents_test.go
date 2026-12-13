@@ -14,7 +14,7 @@ import (
 func extentsTestVolume() *realNTFS {
 	// 4 KiB clusters, an image of 64 clusters.
 	return &realNTFS{f: &memDisk{data: make([]byte, 64*4096)}, partOffset: 8192,
-		boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
+		boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8, totalSectors: 64 * 8}}
 }
 
 func nonRes(size uint64, runs ...dataRun) *attribute {
@@ -89,7 +89,7 @@ func TestAttrExtentsRefusals(t *testing.T) {
 	for i := 0; i < maxExtents+2; i++ {
 		runs = append(runs, dataRun{lengthClusters: 1, startCluster: int64(i%2) * 10}) // never adjacent
 	}
-	rr := &realNTFS{f: &memDisk{data: make([]byte, 64*4096)}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
+	rr := &realNTFS{f: &memDisk{data: make([]byte, 64*4096)}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8, totalSectors: 64 * 8}}
 	if _, err := rr.attrExtents(nonRes(uint64(len(runs))*4096, runs...)); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("too many extents: %v", err)
 	}
@@ -115,6 +115,15 @@ func TestAttrExtentsRefusals(t *testing.T) {
 	vol.partOffset = 1<<63 - 100 // the sum overflows
 	if _, ok := vol.volumeEnd(); ok {
 		t.Error("an overflowing volume end was believed")
+	}
+	// An unknown or absurd total-sector count refuses instead of skipping the
+	// volume bound.
+	for _, ts := range []uint64{0, 1 << 63} {
+		vol.boot.totalSectors = ts
+		vol.partOffset = 8192
+		if got, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 3})); err == nil {
+			t.Errorf("totalSectors=%#x accepted: %+v", ts, got)
+		}
 	}
 	// A bogus boot sector.
 	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(0)); err == nil {

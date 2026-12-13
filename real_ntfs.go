@@ -499,7 +499,10 @@ func addCheck(a, b int64) (int64, bool) {
 
 type fileRecord struct {
 	flags uint16
-	attrs []attribute
+	// baseRecord is the base-record number a record claims (header 0x20, low 48
+	// bits); 0 for a base record.
+	baseRecord uint64
+	attrs      []attribute
 }
 
 func (fr *fileRecord) isDir() bool { return fr.flags&fileRecordDirectory != 0 }
@@ -604,6 +607,9 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 	firstAttr := binary.LittleEndian.Uint16(buf[0x14:])
 
 	fr := &fileRecord{flags: flags}
+	if len(buf) >= 0x28 {
+		fr.baseRecord = binary.LittleEndian.Uint64(buf[0x20:]) & 0xFFFFFFFFFFFF
+	}
 	off := int(firstAttr)
 	for off+4 <= len(buf) {
 		typeCode := binary.LittleEndian.Uint32(buf[off:])

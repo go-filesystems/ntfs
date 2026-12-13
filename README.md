@@ -100,7 +100,8 @@ testable with `errors.Is`: `ErrResident` (data lives in the MFT record),
 (attribute-list span not resolvable); more than 2^20 extents wraps
 `ErrTooLarge`. The NTFS metadata files (MFT records below 16: `$MFT`,
 `$LogFile`, `$Bitmap`, ...) are refused with `ErrSystemFile`, and a run that
-ends past the volume's total-sector count (boot sector 0x28) is refused, so an
+ends past the volume's total-sector count (boot sector 0x28; a zero or absurd
+count refuses every mapping) is refused, so an
 extent never points outside the volume. `$Bitmap` is not cross-checked for
 clusters shared with another file. `VolumeFlags()` and `Dirty()` expose `$VOLUME_INFORMATION`
 (`VolumeFlagDirty`, ...). Caveats: check `Dirty()` first; hibernation and Fast

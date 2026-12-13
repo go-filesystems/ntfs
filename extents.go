@@ -164,6 +164,7 @@ func (r *realNTFS) attrExtents(a *attribute) ([]Extent, error) {
 	if cs <= 0 {
 		return nil, fmt.Errorf("ntfs: invalid cluster size")
 	}
+	volEnd, volOK := r.volumeEnd()
 	remaining := int64(a.realSize)
 	var out []Extent
 	var fileOff int64
@@ -189,10 +190,11 @@ func (r *realNTFS) attrExtents(a *attribute) ([]Extent, error) {
 		if !ok || base < 0 {
 			return nil, fmt.Errorf("ntfs: run absolute offset overflow")
 		}
-		if end, ok := r.volumeEnd(); ok {
-			if last, ok := addCheck(base, n); !ok || last > end {
-				return nil, fmt.Errorf("ntfs: run of %d bytes at cluster %d lies past the end of the volume", n, run.startCluster)
-			}
+		if !volOK {
+			return nil, fmt.Errorf("ntfs: boot sector total-sector count %d unusable; cannot bound runs by the volume", r.boot.totalSectors)
+		}
+		if last, ok := addCheck(base, n); !ok || last > volEnd {
+			return nil, fmt.Errorf("ntfs: run of %d bytes at cluster %d lies past the end of the volume", n, run.startCluster)
 		}
 		if !r.backed(base, n) {
 			return nil, fmt.Errorf("ntfs: run of %d bytes at cluster %d lies past the end of the image", n, run.startCluster)

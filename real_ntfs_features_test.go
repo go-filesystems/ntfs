@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -555,6 +556,22 @@ func TestFeature_AttributeListSplitData(t *testing.T) {
 	// Extension record holds the VCN-1 fragment (its own runlist, startVCN 1).
 	ext.addNonResidentEx(attrData, "", uint64(len(full)), encodeRunlist([]trun{{length: 1, lcn: 151}}), 0, 0, 1)
 	rec25 := buildFileRecord(false, ext.finish())
+
+	// An extension record that names another base record is refused: a forged
+	// list must not splice a foreign file's runs into this one.
+	forged := append([]byte(nil), rec25...)
+	binary.LittleEndian.PutUint64(forged[0x20:], 7)
+	imgForged := assemble(t, 256,
+		map[int][]byte{24: rec24, 25: forged},
+		[]indexEntry{{mftRef: 24, name: "split.bin"}},
+		map[int64][]byte{150: frag0, 151: frag1})
+	if fsF, _ := Open(imgForged, 0); fsF != nil {
+		if _, err := fsF.ReadFile("/split.bin"); err == nil || !strings.Contains(err.Error(), "belongs to base record") {
+			t.Errorf("forged extension base: %v", err)
+		}
+		fsF.Close()
+	}
+	binary.LittleEndian.PutUint64(rec25[0x20:], 24)
 
 	img := assemble(t, 256,
 		map[int][]byte{24: rec24, 25: rec25},
