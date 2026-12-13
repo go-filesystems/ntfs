@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -410,8 +411,8 @@ func TestExtentsOnSyntheticImage(t *testing.T) {
 	if _, err := r.Extents("/no/such/file"); err == nil {
 		t.Error("a missing path was mapped")
 	}
-	if _, err := r.Extents("/dir"); err == nil {
-		t.Error("a directory was mapped")
+	if _, err := r.Extents("/dir"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("a directory: %v", err)
 	}
 	// big.bin is resident or not depending on the builder; either way it is
 	// answered, never mapped wrongly: when mapped, the bytes at the extents
