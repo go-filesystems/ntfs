@@ -93,8 +93,12 @@ func TestAttrExtentsRefusals(t *testing.T) {
 		t.Errorf("too many extents: %v", err)
 	}
 	// A bogus boot sector.
-	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(1)); err == nil {
+	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(0)); err == nil {
 		t.Error("zero cluster size accepted")
+	}
+	// An overflowing run length is refused even when a later run would do.
+	if got, err := r.attrExtents(nonRes(4096, dataRun{lengthClusters: 1 << 62, startCluster: 1}, dataRun{lengthClusters: 1, startCluster: 2})); err == nil {
+		t.Errorf("overflowing run skipped: %+v", got)
 	}
 }
 
@@ -375,5 +379,96 @@ func TestInterop_Dirty_Gold(t *testing.T) {
 	}
 	if d, err := m.Dirty(); err != nil || !d {
 		t.Fatalf("Dirty = %v, %v", d, err)
+	}
+}
+
+// synthImage returns the synthetic test image, with record 3 ($Volume)
+// replaced by one holding the given $VOLUME_INFORMATION content (nil keeps the
+// original record, which has none).
+func synthImage(t *testing.T, volInfo []byte) *realNTFS {
+	t.Helper()
+	img := buildSeedImage(t)
+	if volInfo != nil {
+		var ab attrBuilder
+		ab.addResident(attrStandardInformation, "", stdInfo())
+		ab.addResident(attrVolumeInformation, "", volInfo)
+		off := int64(tMFTCluster)*tClusterSize + int64(tRecVolume)*tMFTRecordSize
+		copy(img[off:], buildFileRecord(false, ab.finish()))
+	}
+	r, err := openRealNTFS(nopReaderAt(img), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestExtentsOnSyntheticImage(t *testing.T) {
+	r := synthImage(t, nil)
+	if _, err := r.Extents("/hello.txt"); !errors.Is(err, ErrResident) {
+		t.Errorf("hello.txt: %v", err)
+	}
+	if _, err := r.Extents("/no/such/file"); err == nil {
+		t.Error("a missing path was mapped")
+	}
+	if _, err := r.Extents("/dir"); err == nil {
+		t.Error("a directory was mapped")
+	}
+	// big.bin is resident or not depending on the builder; either way it is
+	// answered, never mapped wrongly: when mapped, the bytes at the extents
+	// are the file's bytes.
+	want, err := r.ReadFile("/dir/big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, err := r.Extents("/dir/big.bin")
+	if err != nil {
+		t.Fatalf("big.bin: %v", err)
+	}
+	var got []byte
+	for _, e := range ex {
+		b := make([]byte, e.Length)
+		if _, err := r.f.ReadAt(b, e.DiskOffset); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, b...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("extent bytes differ from ReadFile")
+	}
+}
+
+func TestVolumeFlagsOnSyntheticImage(t *testing.T) {
+	if _, err := synthImage(t, nil).VolumeFlags(); err == nil {
+		t.Error("a $Volume without $VOLUME_INFORMATION was read")
+	}
+	if _, err := synthImage(t, nil).Dirty(); err == nil {
+		t.Error("Dirty: no error without $VOLUME_INFORMATION")
+	}
+	if _, err := synthImage(t, make([]byte, 8)).VolumeFlags(); err == nil {
+		t.Error("a short $VOLUME_INFORMATION was read")
+	}
+	info := make([]byte, 12)
+	binary.LittleEndian.PutUint16(info[10:], VolumeFlagDirty|VolumeFlagResizeLogFile)
+	r := synthImage(t, info)
+	if f, err := r.VolumeFlags(); err != nil || f != VolumeFlagDirty|VolumeFlagResizeLogFile {
+		t.Errorf("flags %#x, %v", f, err)
+	}
+	if d, err := r.Dirty(); err != nil || !d {
+		t.Errorf("dirty: %v, %v", d, err)
+	}
+	binary.LittleEndian.PutUint16(info[10:], VolumeFlagResizeLogFile)
+	if d, err := synthImage(t, info).Dirty(); err != nil || d {
+		t.Errorf("clean volume read as dirty: %v, %v", d, err)
+	}
+	// An unreadable record 3 is an error, not a zero.
+	img := buildSeedImage(t)
+	off := int64(tMFTCluster)*tClusterSize + int64(tRecVolume)*tMFTRecordSize
+	copy(img[off:], make([]byte, 8))
+	bad, err := openRealNTFS(nopReaderAt(img), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.VolumeFlags(); err == nil {
+		t.Error("a corrupt record 3 was read")
 	}
 }
