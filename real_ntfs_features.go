@@ -441,6 +441,7 @@ type attrListEntry struct {
 	name     string
 	startVCN uint64
 	baseRef  uint64 // MFT record number holding this fragment
+	baseSeq  uint16 // sequence half of that reference
 	attrID   uint16
 }
 
@@ -473,7 +474,11 @@ func (r *realNTFS) resolveAttributes(baseRecNo uint64, fr *fileRecord) error {
 	extRecs := map[uint64]*fileRecord{baseRecNo: fr}
 	var order []uint64
 	for _, e := range entries {
-		if _, have := extRecs[e.baseRef]; have {
+		if have, ok := extRecs[e.baseRef]; ok {
+			if have.seq != e.baseSeq {
+				return fmt.Errorf("%w: attribute-list entry names record %d with sequence %d, the record has %d",
+					ErrStaleReference, e.baseRef, e.baseSeq, have.seq)
+			}
 			continue
 		}
 		if len(extRecs) >= maxAttrListRecords {
@@ -487,6 +492,20 @@ func (r *realNTFS) resolveAttributes(baseRecNo uint64, fr *fileRecord) error {
 		// forged list could splice another file's (or $MFT's) runs into this one.
 		if rec.baseRecord != baseRecNo {
 			return fmt.Errorf("ntfs: attribute-list extension record %d belongs to base record %d, not %d", e.baseRef, rec.baseRecord, baseRecNo)
+		}
+		// A freed or reused extension record may still name this base: it must
+		// be in use, carry the sequence the list recorded, and point back at
+		// this base record by number and sequence.
+		if rec.flags&fileRecordInUse == 0 {
+			return fmt.Errorf("%w: attribute-list extension record %d is not in use", ErrStaleReference, e.baseRef)
+		}
+		if rec.seq != e.baseSeq {
+			return fmt.Errorf("%w: attribute-list entry names record %d with sequence %d, the record has %d",
+				ErrStaleReference, e.baseRef, e.baseSeq, rec.seq)
+		}
+		if rec.baseSeq != fr.seq {
+			return fmt.Errorf("%w: extension record %d names base sequence %d, the base record has %d",
+				ErrStaleReference, e.baseRef, rec.baseSeq, fr.seq)
 		}
 		extRecs[e.baseRef] = rec
 		order = append(order, e.baseRef)
@@ -586,6 +605,7 @@ func parseAttrList(body []byte) ([]attrListEntry, error) {
 			name:     name,
 			startVCN: binary.LittleEndian.Uint64(body[off+0x08:]),
 			baseRef:  binary.LittleEndian.Uint64(body[off+0x10:]) & 0x0000FFFFFFFFFFFF,
+			baseSeq:  uint16(binary.LittleEndian.Uint64(body[off+0x10:]) >> 48),
 			attrID:   binary.LittleEndian.Uint16(body[off+0x18:]),
 		})
 		off += recLen

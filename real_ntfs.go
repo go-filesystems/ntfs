@@ -505,7 +505,9 @@ type fileRecord struct {
 	// baseRecord is the base-record number a record claims (header 0x20, low 48
 	// bits); 0 for a base record.
 	baseRecord uint64
-	attrs      []attribute
+	// baseSeq is the sequence half of that base reference (top 16 bits).
+	baseSeq uint16
+	attrs   []attribute
 }
 
 func (fr *fileRecord) isDir() bool { return fr.flags&fileRecordDirectory != 0 }
@@ -611,7 +613,9 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 
 	fr := &fileRecord{flags: flags, seq: binary.LittleEndian.Uint16(buf[0x10:])}
 	if len(buf) >= 0x28 {
-		fr.baseRecord = binary.LittleEndian.Uint64(buf[0x20:]) & 0xFFFFFFFFFFFF
+		rawBase := binary.LittleEndian.Uint64(buf[0x20:])
+		fr.baseRecord = rawBase & 0xFFFFFFFFFFFF
+		fr.baseSeq = uint16(rawBase >> 48)
 	}
 	off := int(firstAttr)
 	for off+4 <= len(buf) {

@@ -648,6 +648,66 @@ func TestExtentsRefuseExtendChildren(t *testing.T) {
 	}
 }
 
+// An extension record reached through $ATTRIBUTE_LIST must be in use, carry the
+// sequence the list recorded, and point back at its base by number AND
+// sequence; a freed extension record still naming its old base would splice
+// stale runs into a file a caller writes to.
+func TestExtentsRefuseAStaleExtensionRecord(t *testing.T) {
+	build := func(t *testing.T, listSeq uint64, mut func(rec25 []byte)) ExtentMapper {
+		t.Helper()
+		frag0 := bytes.Repeat([]byte{0xA1}, tClusterSize)
+		frag1 := bytes.Repeat([]byte{0xB2}, tClusterSize)
+		total := uint64(2 * tClusterSize)
+		ent := attrListEntryBytes(attrData, "", 1, 25, 3)
+		binary.LittleEndian.PutUint64(ent[0x10:], 25|listSeq<<48)
+		var list bytes.Buffer
+		list.Write(attrListEntryBytes(attrStandardInformation, "", 0, 24, 0))
+		list.Write(attrListEntryBytes(attrFileName, "", 0, 24, 1))
+		list.Write(attrListEntryBytes(attrData, "", 0, 24, 2))
+		list.Write(ent)
+		var base attrBuilder
+		base.addResident(attrStandardInformation, "", stdInfo())
+		base.addResident(attrFileName, "", fileNameAttrBody(tRecRoot, "split.bin", false))
+		base.addResident(attrAttributeList, "", list.Bytes())
+		base.addNonResidentEx(attrData, "", total, encodeRunlist([]trun{{length: 1, lcn: 150}}), 0, 0, 0)
+		var ext attrBuilder
+		ext.addNonResidentEx(attrData, "", total, encodeRunlist([]trun{{length: 1, lcn: 151}}), 0, 0, 1)
+		rec25 := buildFileRecord(false, ext.finish())
+		binary.LittleEndian.PutUint64(rec25[0x20:], 24)
+		mut(rec25)
+		img := assemble(t, 256,
+			map[int][]byte{24: buildFileRecord(false, base.finish()), 25: rec25},
+			[]indexEntry{{mftRef: 24, name: "split.bin"}},
+			map[int64][]byte{150: frag0, 151: frag1})
+		fs, err := Open(img, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fs.Close() })
+		rn := fs.(*realNTFS)
+		rn.boot.totalSectors = 1 << 20 // the fixture's boot sector leaves it zero
+		return rn
+	}
+	none := func([]byte) {}
+	if ex, err := build(t, 0, none).Extents("/split.bin"); err != nil || len(ex) != 1 || ex[0].Length != 2*tClusterSize {
+		t.Fatalf("consistent extension record: %+v, %v", ex, err)
+	}
+	for name, c := range map[string]struct {
+		listSeq uint64
+		mut     func([]byte)
+	}{
+		"freed":             {0, func(b []byte) { binary.LittleEndian.PutUint16(b[0x16:], 0) }},
+		"reused (record)":   {0, func(b []byte) { binary.LittleEndian.PutUint16(b[0x10:], 5) }},
+		"stale list entry":  {7, none},
+		"base seq mismatch": {0, func(b []byte) { binary.LittleEndian.PutUint64(b[0x20:], 24|uint64(9)<<48) }},
+	} {
+		ex, err := build(t, c.listSeq, c.mut).Extents("/split.bin")
+		if !errors.Is(err, ErrStaleReference) || ex != nil {
+			t.Errorf("%s: want ErrStaleReference and no extents, got %+v, %v", name, ex, err)
+		}
+	}
+}
+
 // An entry the record does not confirm is refused: the record's own $FILE_NAME
 // must name the directory just walked and the entry's name. This is what an
 // entry left in a freed index block looks like after the file was renamed or

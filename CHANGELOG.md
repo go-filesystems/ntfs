@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.2
+
+- Extension records reached through `$ATTRIBUTE_LIST` must be in use, carry the
+  sequence the list recorded, and name their base record by number and
+  sequence; the list's entries for the base record must match its sequence.
+  A mismatch gives `ErrStaleReference` (so `Extents` returns no extents; reads
+  of such a file fail too).
+
 ## v0.7.1
 
 - `Extents` compares each directory entry's MFT sequence number with its
