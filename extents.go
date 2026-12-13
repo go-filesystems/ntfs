@@ -126,6 +126,12 @@ func (r *realNTFS) recordExtents(rec uint64, fr *fileRecord, p string) ([]Extent
 	if rec < firstUserRecord {
 		return nil, fmt.Errorf("%w: %q is MFT record %d", ErrSystemFile, p, rec)
 	}
+	if fr.baseRecord != 0 {
+		return nil, fmt.Errorf("ntfs: %q is an extension record of record %d, not a file", p, fr.baseRecord)
+	}
+	if fr.flags&fileRecordInUse == 0 {
+		return nil, fmt.Errorf("ntfs: %q is a deleted (not in use) MFT record", p)
+	}
 	if fr.isDir() {
 		return nil, fmt.Errorf("ntfs: %q is a directory", p)
 	}

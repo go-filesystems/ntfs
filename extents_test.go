@@ -447,7 +447,7 @@ func TestExtentsOnSyntheticImage(t *testing.T) {
 		t.Errorf("hello.txt: %v", err)
 	}
 	// The metadata files (records < 16) are refused whatever their attributes.
-	fr := &fileRecord{attrs: []attribute{*nonRes(4096, dataRun{lengthClusters: 1, startCluster: 1})}}
+	fr := &fileRecord{flags: fileRecordInUse, attrs: []attribute{*nonRes(4096, dataRun{lengthClusters: 1, startCluster: 1})}}
 	for _, rec := range []uint64{0, 2, 6, 15} {
 		if _, err := r.recordExtents(rec, fr, "/$x"); !errors.Is(err, ErrSystemFile) {
 			t.Errorf("record %d: want ErrSystemFile, got %v", rec, err)
@@ -455,6 +455,16 @@ func TestExtentsOnSyntheticImage(t *testing.T) {
 	}
 	if _, err := r.recordExtents(16, fr, "/x"); errors.Is(err, ErrSystemFile) {
 		t.Errorf("record 16 refused as a system file")
+	}
+	ext := *fr
+	ext.baseRecord = 6 // an extension record of $Bitmap
+	if got, err := r.recordExtents(40, &ext, "/x"); err == nil || !strings.Contains(err.Error(), "extension record") {
+		t.Errorf("extension record mapped: %+v, %v", got, err)
+	}
+	del := *fr
+	del.flags = 0
+	if got, err := r.recordExtents(40, &del, "/x"); err == nil || !strings.Contains(err.Error(), "not in use") {
+		t.Errorf("deleted record mapped: %+v, %v", got, err)
 	}
 	if _, err := r.Extents("/no/such/file"); err == nil || errors.Is(err, ErrSystemFile) || !strings.Contains(err.Error(), "not found") {
 		t.Error("a missing path was mapped")
