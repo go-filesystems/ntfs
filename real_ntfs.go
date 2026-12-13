@@ -187,6 +187,7 @@ type bootSector struct {
 	mftCluster        uint64 // $MftClusterNumber
 	mftRecordSize     uint32 // bytes per FILE record
 	indexRecordSize   uint32 // bytes per INDX block
+	totalSectors      uint64 // boot sector 0x28; 0 = unknown
 }
 
 func (b *bootSector) clusterSize() int64 {
@@ -326,6 +327,7 @@ func (r *realNTFS) parseBoot() error {
 		bytesPerSector:    bps,
 		sectorsPerCluster: spc,
 		mftCluster:        mftClus,
+		totalSectors:      binary.LittleEndian.Uint64(buf[0x28:]),
 	}
 	b.mftRecordSize = decodeClustersPerRecord(int8(buf[0x40]), b.clusterSize())
 	b.indexRecordSize = decodeClustersPerRecord(int8(buf[0x44]), b.clusterSize())
@@ -497,7 +499,10 @@ func addCheck(a, b int64) (int64, bool) {
 
 type fileRecord struct {
 	flags uint16
-	attrs []attribute
+	// baseRecord is the base-record number a record claims (header 0x20, low 48
+	// bits); 0 for a base record.
+	baseRecord uint64
+	attrs      []attribute
 }
 
 func (fr *fileRecord) isDir() bool { return fr.flags&fileRecordDirectory != 0 }
@@ -520,6 +525,11 @@ type attribute struct {
 	// non-resident payload
 	runs     []dataRun
 	realSize uint64 // logical data size in bytes (authoritative on the VCN-0 fragment)
+	initSize uint64 // initialized size (offset 0x38); bytes past it read as zeros
+	// vcnGap is set by mergeAttributes when the fragments of an attribute list
+	// are not contiguous in VCN, so the stitched runlist cannot be trusted to
+	// map a file offset to a cluster.
+	vcnGap bool
 	// startVCN/lastVCN bound the runlist fragment this attribute record
 	// carries. A single-record attribute starts at VCN 0; attribute-list
 	// fragments carry successive VCN ranges that resolveAttributes stitches
@@ -597,6 +607,9 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 	firstAttr := binary.LittleEndian.Uint16(buf[0x14:])
 
 	fr := &fileRecord{flags: flags}
+	if len(buf) >= 0x28 {
+		fr.baseRecord = binary.LittleEndian.Uint64(buf[0x20:]) & 0xFFFFFFFFFFFF
+	}
 	off := int(firstAttr)
 	for off+4 <= len(buf) {
 		typeCode := binary.LittleEndian.Uint32(buf[off:])
@@ -670,6 +683,9 @@ func (r *realNTFS) parseAttribute(buf []byte) (attribute, error) {
 	// (startVCN 0); later attribute-list fragments repeat the allocated size
 	// but resolveAttributes takes realSize from the VCN-0 fragment.
 	a.realSize = binary.LittleEndian.Uint64(buf[0x30:])
+	if len(buf) >= 0x40 {
+		a.initSize = binary.LittleEndian.Uint64(buf[0x38:])
+	}
 	runOff := int(binary.LittleEndian.Uint16(buf[0x20:]))
 	runData, err := safeio.Slice(buf, runOff, len(buf)-runOff)
 	if err != nil {
