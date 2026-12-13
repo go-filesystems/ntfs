@@ -107,12 +107,21 @@ func TestAudit_parseIndexEntriesAt_hugeOffset(t *testing.T) {
 
 func TestAudit_parseFileRecord_hugeAllocatedSize(t *testing.T) {
 	r := &realNTFS{boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 1}}
-	for _, v := range []uint32{0, 0x80000000, 0xFFFFFFFF} {
-		rec := buildFileRecord(false, nil)
+	if _, err := r.parseFileRecord(recWithStdInfo()); err != nil {
+		t.Fatalf("control record refused: %v", err)
+	}
+	for _, v := range []uint32{0, 512, 1023, 1025, 0x80000000, 0xFFFFFFFF} {
+		rec := recWithStdInfo()
 		binary.LittleEndian.PutUint32(rec[0x1C:], v)
 		if _, err := r.parseFileRecord(rec); err == nil {
 			t.Errorf("allocated size %#x accepted", v)
 		}
+	}
+	// Used size larger than the record.
+	rec := recWithStdInfo()
+	binary.LittleEndian.PutUint32(rec[0x18:], 1025)
+	if _, err := r.parseFileRecord(rec); err == nil {
+		t.Error("used size beyond allocated size accepted")
 	}
 }
 

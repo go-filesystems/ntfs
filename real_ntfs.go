@@ -586,6 +586,13 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 		return nil, fmt.Errorf("ntfs: FILE fixup: %w", err)
 	}
 
+	// ntfs-3g ntfs_mft_record_check: the allocated size (0x1C) must be the
+	// record size and the used size (0x18) must fit in it. Compared in uint64
+	// (M17) so a value >= 2^31 cannot go negative on a 32-bit int.
+	if used, alloc := binary.LittleEndian.Uint32(buf[0x18:]), binary.LittleEndian.Uint32(buf[0x1C:]); uint64(alloc) != uint64(len(buf)) || used > alloc {
+		return nil, fmt.Errorf("ntfs: FILE record sizes inconsistent (used %d, allocated %d, record %d)", used, alloc, len(buf))
+	}
+
 	flags := binary.LittleEndian.Uint16(buf[0x16:])
 	firstAttr := binary.LittleEndian.Uint16(buf[0x14:])
 

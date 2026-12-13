@@ -95,7 +95,7 @@ func (r *realNTFS) loadUpCase() []uint16 {
 
 // foldName maps a name through the volume's $UpCase table (one UTF-16 code
 // unit at a time, as NTFS does), or through simple case folding when the table
-// is unavailable.
+// is unavailable (strings.ToUpper: Unicode upper-casing, not full case folding).
 func foldName(table []uint16, s string) string {
 	if table == nil {
 		return strings.ToUpper(s)
