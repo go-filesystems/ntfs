@@ -6,5 +6,6 @@
   `Open`: the on-disk extents of a file's unnamed `$DATA` stream, so a caller
   can patch bytes in place on the raw device. Read-only; the library writes
   nothing. Typed refusals `ErrResident`, `ErrCompressed`, `ErrSparse`,
-  `ErrEncrypted`, `ErrUninitialized`, `ErrIncomplete`.
+  `ErrEncrypted`, `ErrUninitialized`, `ErrIncomplete`, `ErrSystemFile` (MFT
+  records below 16). Runs past the volume's total-sector count are refused.
 - Add `FuzzExtents` and ntfs-3g interop tests (round-trip patch).

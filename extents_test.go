@@ -93,6 +93,22 @@ func TestAttrExtentsRefusals(t *testing.T) {
 	if _, err := rr.attrExtents(nonRes(uint64(len(runs))*4096, runs...)); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("too many extents: %v", err)
 	}
+	// A run inside the device but past the end of the NTFS volume is refused.
+	vol := extentsTestVolume()
+	vol.boot.totalSectors = 8 * 10 // 10 clusters
+	if _, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 9})); err != nil {
+		t.Errorf("last cluster of the volume refused: %v", err)
+	}
+	if got, err := vol.attrExtents(nonRes(4096, dataRun{lengthClusters: 1, startCluster: 10})); err == nil {
+		t.Errorf("run past the volume end accepted: %+v", got)
+	}
+	if got, err := vol.attrExtents(nonRes(8192, dataRun{lengthClusters: 2, startCluster: 9})); err == nil {
+		t.Errorf("run straddling the volume end accepted: %+v", got)
+	}
+	vol.boot.totalSectors = 1 << 63
+	if _, ok := vol.volumeEnd(); ok {
+		t.Error("an absurd total-sector count was believed")
+	}
 	// A bogus boot sector.
 	if _, err := (&realNTFS{f: &memDisk{}}).attrExtents(nonRes(0)); err == nil {
 		t.Error("zero cluster size accepted")
@@ -408,7 +424,17 @@ func TestExtentsOnSyntheticImage(t *testing.T) {
 	if _, err := r.Extents("/hello.txt"); !errors.Is(err, ErrResident) {
 		t.Errorf("hello.txt: %v", err)
 	}
-	if _, err := r.Extents("/no/such/file"); err == nil {
+	// The metadata files (records < 16) are refused whatever their attributes.
+	fr := &fileRecord{attrs: []attribute{*nonRes(4096, dataRun{lengthClusters: 1, startCluster: 1})}}
+	for _, rec := range []uint64{0, 2, 6, 15} {
+		if _, err := r.recordExtents(rec, fr, "/$x"); !errors.Is(err, ErrSystemFile) {
+			t.Errorf("record %d: want ErrSystemFile, got %v", rec, err)
+		}
+	}
+	if _, err := r.recordExtents(16, fr, "/x"); errors.Is(err, ErrSystemFile) {
+		t.Errorf("record 16 refused as a system file")
+	}
+	if _, err := r.Extents("/no/such/file"); err == nil || errors.Is(err, ErrSystemFile) || !strings.Contains(err.Error(), "not found") {
 		t.Error("a missing path was mapped")
 	}
 	if _, err := r.Extents("/dir"); err == nil || !strings.Contains(err.Error(), "is a directory") {

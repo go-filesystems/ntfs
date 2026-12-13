@@ -44,6 +44,29 @@ var (
 	ErrIncomplete = errors.New("ntfs: $DATA runlist does not cover its data size")
 )
 
+// ErrSystemFile: the file is one of the NTFS metadata files (MFT records below
+// 16: $MFT, $LogFile, $Bitmap, ...). Writing them in place would bypass the
+// fixups and the allocation bookkeeping.
+var ErrSystemFile = errors.New("ntfs: NTFS metadata file; refused")
+
+// firstUserRecord is the first MFT record number that is not reserved for
+// NTFS metadata.
+const firstUserRecord = 16
+
+// volumeEnd returns the absolute byte offset one past the NTFS volume, from the
+// boot sector's total-sector count; ok is false when the count is absent or
+// does not fit.
+func (r *realNTFS) volumeEnd() (int64, bool) {
+	if r.boot.totalSectors == 0 || r.boot.totalSectors > 1<<62 {
+		return 0, false
+	}
+	n, ok := mulCheck(int64(r.boot.totalSectors), int64(r.boot.bytesPerSector))
+	if !ok {
+		return 0, false
+	}
+	return addCheck(n, r.partOffset)
+}
+
 // maxExtents bounds the extents one call returns; a hostile runlist cannot make
 // the result larger. Exceeding it wraps ErrTooLarge.
 const maxExtents = 1 << 20
@@ -90,9 +113,18 @@ var _ ExtentMapper = (*realNTFS)(nil)
 
 // Extents implements ExtentMapper.
 func (r *realNTFS) Extents(p string) ([]Extent, error) {
-	_, fr, err := r.resolvePath(p)
+	rec, fr, err := r.resolvePath(p)
 	if err != nil {
 		return nil, err
+	}
+	return r.recordExtents(rec, fr, p)
+}
+
+// recordExtents maps the unnamed $DATA of MFT record rec, refusing the
+// metadata files.
+func (r *realNTFS) recordExtents(rec uint64, fr *fileRecord, p string) ([]Extent, error) {
+	if rec < firstUserRecord {
+		return nil, fmt.Errorf("%w: %q is MFT record %d", ErrSystemFile, p, rec)
 	}
 	if fr.isDir() {
 		return nil, fmt.Errorf("ntfs: %q is a directory", p)
@@ -156,6 +188,11 @@ func (r *realNTFS) attrExtents(a *attribute) ([]Extent, error) {
 		}
 		if !ok || base < 0 {
 			return nil, fmt.Errorf("ntfs: run absolute offset overflow")
+		}
+		if end, ok := r.volumeEnd(); ok {
+			if last, ok := addCheck(base, n); !ok || last > end {
+				return nil, fmt.Errorf("ntfs: run of %d bytes at cluster %d lies past the end of the volume", n, run.startCluster)
+			}
 		}
 		if !r.backed(base, n) {
 			return nil, fmt.Errorf("ntfs: run of %d bytes at cluster %d lies past the end of the image", n, run.startCluster)

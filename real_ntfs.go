@@ -187,6 +187,7 @@ type bootSector struct {
 	mftCluster        uint64 // $MftClusterNumber
 	mftRecordSize     uint32 // bytes per FILE record
 	indexRecordSize   uint32 // bytes per INDX block
+	totalSectors      uint64 // boot sector 0x28; 0 = unknown
 }
 
 func (b *bootSector) clusterSize() int64 {
@@ -326,6 +327,7 @@ func (r *realNTFS) parseBoot() error {
 		bytesPerSector:    bps,
 		sectorsPerCluster: spc,
 		mftCluster:        mftClus,
+		totalSectors:      binary.LittleEndian.Uint64(buf[0x28:]),
 	}
 	b.mftRecordSize = decodeClustersPerRecord(int8(buf[0x40]), b.clusterSize())
 	b.indexRecordSize = decodeClustersPerRecord(int8(buf[0x44]), b.clusterSize())
