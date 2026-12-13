@@ -199,11 +199,22 @@ func indexEntryBytes(mftRef uint64, name string, isDir bool) []byte {
 	return e
 }
 
+// indexEntryFor builds the INDEX_ENTRY of c, marking it as a symlink reparse
+// point (FILE_ATTRIBUTE_REPARSE_POINT + tag) when c.isLink.
+func indexEntryFor(c indexEntry) []byte {
+	eb := indexEntryBytes(c.mftRef, c.name, c.isDir)
+	if c.isLink {
+		binary.LittleEndian.PutUint32(eb[0x10+0x38:], 0x400)
+		binary.LittleEndian.PutUint32(eb[0x10+0x3C:], reparseTagSymlink)
+	}
+	return eb
+}
+
 // indexRootBody builds an $INDEX_ROOT attribute body listing children.
 func indexRootBody(children []indexEntry) []byte {
 	var entries bytes.Buffer
 	for _, c := range children {
-		entries.Write(indexEntryBytes(c.mftRef, c.name, c.isDir))
+		entries.Write(indexEntryFor(c))
 	}
 	// Terminating "last" entry: 0x10-byte header with the last flag set.
 	last := make([]byte, 0x10)
@@ -837,7 +848,7 @@ func buildINDXBlock(vcn uint64, children []indexEntry) []byte {
 	const blkSize = 512
 	var entries bytes.Buffer
 	for _, c := range children {
-		entries.Write(indexEntryBytes(c.mftRef, c.name, c.isDir))
+		entries.Write(indexEntryFor(c))
 	}
 	last := make([]byte, 0x10)
 	binary.LittleEndian.PutUint16(last[0x08:], 0x10)
@@ -991,7 +1002,7 @@ func TestRealNTFS_ParseErrors(t *testing.T) {
 	}
 
 	// applyFixup: out-of-range USA.
-	if err := applyFixup(make([]byte, 16), 100, 3, 512); err == nil {
+	if err := applyFixup(make([]byte, 16), 100, 3); err == nil {
 		t.Error("applyFixup(out of range): expected error")
 	}
 	// applyFixup: USN mismatch in a sector. Set a nonzero USN in the USA
@@ -999,12 +1010,13 @@ func TestRealNTFS_ParseErrors(t *testing.T) {
 	buf := make([]byte, 1024)
 	buf[0x30] = 0xAB // USN low byte
 	buf[0x31] = 0xCD // USN high byte
-	if err := applyFixup(buf, 0x30, 3, 512); err == nil {
+	if err := applyFixup(buf, 0x30, 3); err == nil {
 		t.Error("applyFixup(mismatch): expected error")
 	}
-	// applyFixup: zero count is a no-op.
-	if err := applyFixup(make([]byte, 1024), 0x30, 0, 512); err != nil {
-		t.Errorf("applyFixup(count=0): unexpected error %v", err)
+	// applyFixup: a zero count means "no fixup" and is refused (L14): an
+	// unprotected record cannot be told from a torn one.
+	if err := applyFixup(make([]byte, 1024), 0x30, 0); err == nil {
+		t.Error("applyFixup(count=0): expected error")
 	}
 
 	// decodeRunList: truncated run.

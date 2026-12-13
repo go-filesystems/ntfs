@@ -35,14 +35,17 @@ package filesystem_ntfs
 //   - ReadFile / ListDir / Stat / ReadLink / ListStreams / ReadStream
 //     wired to the above.
 //
-// What is intentionally NOT implemented here (the reader returns an
-// error or an empty result): any write path, $Bitmap accounting, and
-// EFS-encrypted ($EFS) data (which cannot be materialised without the
-// user's decryption keys). These are documented as follow-up work.
+//   - Case-insensitive path lookup through $UpCase, and the volume dirty
+//     flag (DirtyReporter); see real_ntfs_volume.go.
+//
+// What is intentionally NOT implemented here: any write path (every mutator
+// returns a *ReadOnlyError, errors.Is ErrReadOnlyVolume), $Bitmap
+// accounting, $LogFile replay, and EFS-encrypted ($EFS) data (which cannot
+// be materialised without the user's decryption keys). These are tracked as
+// follow-up issues.
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	iofs "io/fs"
@@ -50,6 +53,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf16"
 
 	filesystem "github.com/go-filesystems/interface"
@@ -169,11 +173,11 @@ const (
 	// bounded above by 64 KiB; we only need a floor plus a power-of-two
 	// requirement.
 	minBytesPerSector = 512
+	// fixupStride is the multi-sector-transfer stride: every 512 bytes of a
+	// FILE record or INDX block ends in an update-sequence word, regardless of
+	// the volume's sector size (a 4Kn volume still uses 512).
+	fixupStride = 512
 )
-
-// realErrReadOnly is returned by every mutating method on the real-NTFS
-// reader: this foundation is read-only.
-var realErrReadOnly = errors.New("ntfs: real-NTFS volumes are read-only in this driver")
 
 // bootSector holds the parsed BIOS Parameter Block fields the reader
 // needs. All multi-byte fields are little-endian on disk.
@@ -205,6 +209,10 @@ type realNTFS struct {
 	// maxData is the ceiling on the bytes one attribute read may allocate;
 	// zero means DefaultMaxDataSize. See SetMaxDataSize.
 	maxData int64
+
+	// upcase is the volume's $UpCase table, loaded once by loadUpCase.
+	upcaseOnce sync.Once
+	upcase     []uint16
 }
 
 // DefaultMaxDataSize is the most bytes one ReadFile / ReadStream / directory
@@ -574,7 +582,7 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 	}
 	usaOffset := binary.LittleEndian.Uint16(buf[0x04:])
 	usaCount := binary.LittleEndian.Uint16(buf[0x06:])
-	if err := applyFixup(buf, usaOffset, usaCount, r.boot.bytesPerSector); err != nil {
+	if err := applyFixup(buf, usaOffset, usaCount); err != nil {
 		return nil, fmt.Errorf("ntfs: FILE fixup: %w", err)
 	}
 
@@ -591,10 +599,14 @@ func (r *realNTFS) parseFileRecord(buf []byte) (*fileRecord, error) {
 		if off+8 > len(buf) {
 			break
 		}
-		recLen := int(binary.LittleEndian.Uint32(buf[off+4:]))
-		if recLen <= 0 || off+recLen > len(buf) {
-			return nil, fmt.Errorf("ntfs: bad attribute length %d at %d", recLen, off)
+		// M17: compare in uint64 before converting. On a 32-bit int a length
+		// >= 2^31 converts negative and off+recLen can wrap, passing the
+		// bound and then slicing with a negative length (panic).
+		recLen64 := uint64(binary.LittleEndian.Uint32(buf[off+4:]))
+		if recLen64 == 0 || recLen64 > uint64(len(buf)-off) {
+			return nil, fmt.Errorf("ntfs: bad attribute length %d at %d", recLen64, off)
 		}
+		recLen := int(recLen64)
 		a, err := r.parseAttribute(buf[off : off+recLen])
 		if err != nil {
 			return nil, err
@@ -669,25 +681,36 @@ func (r *realNTFS) parseAttribute(buf []byte) (attribute, error) {
 // are the original last two bytes of each sector. On disk, the last two
 // bytes of every sector in the record hold the USN; this routine
 // verifies that and restores the saved bytes.
-func applyFixup(buf []byte, usaOffset, usaCount uint16, bytesPerSector uint32) error {
-	if usaCount == 0 {
-		return nil
+//
+// L14 (audit 2026-12-11): the fixup is mandatory and exact. The stride is
+// always 512 bytes (NTFS_BLOCK_SIZE in ntfs-3g, the "sector" of the Linux-NTFS
+// documentation's multi-sector transfer protection) whatever the volume's
+// bytes-per-sector, and the array must hold one USN plus one word per 512
+// bytes of the record. A count of 0, or one that covers only the first sectors,
+// would otherwise leave later sectors unverified (torn writes accepted) and
+// their last two bytes holding the USN instead of data.
+func applyFixup(buf []byte, usaOffset, usaCount uint16) error {
+	if len(buf) == 0 || len(buf)%fixupStride != 0 {
+		return fmt.Errorf("record size %d is not a multiple of %d", len(buf), fixupStride)
+	}
+	if want := len(buf)/fixupStride + 1; int(usaCount) != want {
+		return fmt.Errorf("USA count %d, want %d for a %d-byte record", usaCount, want, len(buf))
 	}
 	uo := int(usaOffset)
+	if uo%2 != 0 || uo < 6 {
+		return fmt.Errorf("USA offset %d misaligned or inside the header", uo)
+	}
 	if err := safeio.CheckBounds(uo, int(usaCount)*2, len(buf)); err != nil {
 		return fmt.Errorf("USA out of range: %w", err)
+	}
+	// The array must not overlap the first sector's trailing word it protects.
+	if uo+int(usaCount)*2 > fixupStride-2 {
+		return fmt.Errorf("USA overlaps the first sector's tail")
 	}
 	usn := buf[uo : uo+2]
 	sectors := int(usaCount) - 1
 	for i := 0; i < sectors; i++ {
-		sectorEnd := (i + 1) * int(bytesPerSector)
-		// H4: a bytes-per-sector of 0/1 (or any sector ending before its
-		// own trailing word) makes sectorEnd-2 negative; reject it rather
-		// than panic. parseBoot already enforces bps>=512, but INDX blocks
-		// reach here through the same path so keep the guard local.
-		if sectorEnd < 2 || sectorEnd > len(buf) {
-			return fmt.Errorf("fixup sector %d beyond record", i)
-		}
+		sectorEnd := (i + 1) * fixupStride
 		tail := buf[sectorEnd-2 : sectorEnd]
 		if tail[0] != usn[0] || tail[1] != usn[1] {
 			return fmt.Errorf("fixup mismatch in sector %d", i)
@@ -1029,6 +1052,7 @@ type indexEntry struct {
 	name   string
 	ns     byte
 	isDir  bool
+	isLink bool // reparse point whose tag is a symlink or junction
 }
 
 // listDirRecord enumerates the children of a directory FILE record by
@@ -1055,7 +1079,7 @@ func (r *realNTFS) listDirRecord(fr *fileRecord) ([]indexEntry, error) {
 	// entry offset is relative to the start of the INDEX_HEADER (0x10).
 	indexHeader := rb[0x10:]
 	firstEntryOff := binary.LittleEndian.Uint32(indexHeader[0x00:])
-	rootEntries, err := parseIndexEntries(indexHeader, int(firstEntryOff))
+	rootEntries, err := parseIndexEntriesAt(indexHeader, firstEntryOff)
 	if err != nil {
 		return entries, err
 	}
@@ -1090,7 +1114,7 @@ func (r *realNTFS) listDirRecord(fr *fileRecord) ([]indexEntry, error) {
 			}
 			usaOff := binary.LittleEndian.Uint16(blk[0x04:])
 			usaCnt := binary.LittleEndian.Uint16(blk[0x06:])
-			if err := applyFixup(blk, usaOff, usaCnt, r.boot.bytesPerSector); err != nil {
+			if err := applyFixup(blk, usaOff, usaCnt); err != nil {
 				return entries, fmt.Errorf("ntfs: INDX fixup: %w", err)
 			}
 			// INDX header: bytes 0x18 begin the INDEX_HEADER. Entry
@@ -1098,7 +1122,7 @@ func (r *realNTFS) listDirRecord(fr *fileRecord) ([]indexEntry, error) {
 			// guarantees these four bytes are in range).
 			ih := blk[0x18:]
 			firstOff := binary.LittleEndian.Uint32(ih[0x00:])
-			blkEntries, err := parseIndexEntries(ih, int(firstOff))
+			blkEntries, err := parseIndexEntriesAt(ih, firstOff)
 			if err != nil {
 				return entries, err
 			}
@@ -1106,6 +1130,18 @@ func (r *realNTFS) listDirRecord(fr *fileRecord) ([]indexEntry, error) {
 		}
 	}
 	return entries, nil
+}
+
+// parseIndexEntriesAt is parseIndexEntries for an on-disk uint32 first-entry
+// offset. M17: the offset is compared in uint64 against the buffer before it
+// becomes an int, so a value >= 2^31 cannot go negative on a 32-bit build and
+// index buf[off:] out of range. An offset past the buffer is an error, as it is
+// in ntfs-3g (ntfs_index_entry_inconsistent) and Linux ntfs3 (hdr_first_de).
+func parseIndexEntriesAt(buf []byte, firstOff uint32) ([]indexEntry, error) {
+	if uint64(firstOff) > uint64(len(buf)) {
+		return nil, fmt.Errorf("ntfs: index first-entry offset %d beyond %d-byte index", firstOff, len(buf))
+	}
+	return parseIndexEntries(buf, int(firstOff))
 }
 
 // parseIndexEntries walks a run of INDEX_ENTRY structures starting at
@@ -1137,11 +1173,16 @@ func parseIndexEntries(buf []byte, firstOff int) ([]indexEntry, error) {
 				// FILE_NAME flags at +0x38 hold the FILE_ATTRIBUTE bits;
 				// bit 0x10000000 marks a directory.
 				fileAttr := binary.LittleEndian.Uint32(buf[off+0x10+0x38:])
+				// FILE_ATTRIBUTE_REPARSE_POINT (0x400): the field at +0x3C
+				// then holds the reparse tag.
+				isLink := fileAttr&0x400 != 0 &&
+					isLinkTag(binary.LittleEndian.Uint32(buf[off+0x10+0x3C:]))
 				out = append(out, indexEntry{
 					mftRef: mftRef,
 					name:   fn.name,
 					ns:     fn.namespace,
 					isDir:  fileAttr&0x10000000 != 0,
+					isLink: isLink,
 				})
 			}
 		}
@@ -1179,6 +1220,17 @@ func (r *realNTFS) resolvePath(p string) (uint64, *fileRecord, error) {
 				nextNo = e.mftRef
 				found = true
 				break
+			}
+		}
+		if !found {
+			// NTFS lookups are case-insensitive through $UpCase; an exact
+			// match above wins (POSIX-namespace names may differ only by case).
+			for _, e := range entries {
+				if e.name != "." && e.name != "" && r.namesEqual(e.name, comp) {
+					nextNo = e.mftRef
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -1251,6 +1303,9 @@ func (r *realNTFS) ListDir(p string) ([]filesystem.DirEntry, error) {
 		if e.isDir {
 			ft = 2 // directory
 		}
+		if e.isLink {
+			ft = 7 // symlink / junction (EXT2_FT_SYMLINK, as the interface uses)
+		}
 		out = append(out, filesystem.NewDirEntry(e.mftRef, n, ft))
 	}
 	return out, nil
@@ -1260,6 +1315,12 @@ func (r *realNTFS) Stat(p string) (filesystem.Stat, error) {
 	recNo, fr, err := r.resolvePath(p)
 	if err != nil {
 		return nil, err
+	}
+	// A symlink or junction is reported as a link (S_IFLNK) even though a
+	// junction also carries the directory flag, so a walker does not follow it
+	// blindly into a loop.
+	if _, ok := linkTag(fr); ok {
+		return filesystem.NewStat(0o120777, 0, recNo), nil
 	}
 	if fr.isDir() {
 		return filesystem.NewStat(0o040755, 0, recNo), nil
@@ -1388,20 +1449,31 @@ func stripNTNamespacePrefix(s string) string {
 
 // ---- mutating methods: read-only foundation ----
 
-func (r *realNTFS) WriteFile(p string, data []byte, perm os.FileMode) error { return realErrReadOnly }
-func (r *realNTFS) MkDir(p string, perm os.FileMode) error                  { return realErrReadOnly }
-func (r *realNTFS) DeleteFile(p string) error                               { return realErrReadOnly }
-func (r *realNTFS) DeleteDir(p string) error                                { return realErrReadOnly }
-func (r *realNTFS) Rename(oldPath, newPath string) error                    { return realErrReadOnly }
-func (r *realNTFS) Symlink(target, linkPath string) error                   { return realErrReadOnly }
-func (r *realNTFS) SetLabel(label string) error                             { return realErrReadOnly }
-func (r *realNTFS) Grow(newSizeBytes int64) error                           { return realErrReadOnly }
-func (r *realNTFS) Shrink(newSizeBytes int64) error                         { return realErrReadOnly }
-func (r *realNTFS) Resize(newSizeBytes int64) error                         { return realErrReadOnly }
-
-// Compact is a no-op for real NTFS (the NTFSIMG1 in-image compaction has
-// no meaning here).
-func (r *realNTFS) Compact() error { return realErrReadOnly }
+// Each refusal below is a typed *ReadOnlyError (errors.Is ErrReadOnlyVolume),
+// a deliberate and documented decision per write group, not an oversight:
+//
+//   - WriteFile, MkDir, DeleteFile, DeleteDir, Rename, Symlink: need an MFT
+//     record allocator, $Bitmap updates, index insert/remove with B+-tree
+//     split/merge, and $LogFile-consistent ordering. Refused.
+//   - SetLabel: rewrites $Volume's $VOLUME_NAME (a resident attribute that may
+//     need to grow the record). Refused.
+//   - Grow, Shrink, Resize: rewrite the boot sector, $Bitmap and $MFTMirr.
+//     Refused.
+//   - Compact: has no meaning for real NTFS (NTFSIMG1 in-image compaction).
+//     Refused.
+func (r *realNTFS) WriteFile(p string, data []byte, perm os.FileMode) error {
+	return readOnly("WriteFile")
+}
+func (r *realNTFS) MkDir(p string, perm os.FileMode) error { return readOnly("MkDir") }
+func (r *realNTFS) DeleteFile(p string) error              { return readOnly("DeleteFile") }
+func (r *realNTFS) DeleteDir(p string) error               { return readOnly("DeleteDir") }
+func (r *realNTFS) Rename(oldPath, newPath string) error   { return readOnly("Rename") }
+func (r *realNTFS) Symlink(target, linkPath string) error  { return readOnly("Symlink") }
+func (r *realNTFS) SetLabel(label string) error            { return readOnly("SetLabel") }
+func (r *realNTFS) Grow(newSizeBytes int64) error          { return readOnly("Grow") }
+func (r *realNTFS) Shrink(newSizeBytes int64) error        { return readOnly("Shrink") }
+func (r *realNTFS) Resize(newSizeBytes int64) error        { return readOnly("Resize") }
+func (r *realNTFS) Compact() error                         { return readOnly("Compact") }
 
 // FragmentationStats / Layout are NTFSIMG1-specific concepts; the real
 // reader reports empties rather than fabricating numbers.

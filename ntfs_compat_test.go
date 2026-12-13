@@ -224,22 +224,16 @@ func TestReadMkntfsImage(t *testing.T) {
 	}
 	fs, err := Open(work, 0)
 	if err != nil {
-		t.Skipf("Open() rejected real-NTFS image (expected — this driver does not yet implement real NTFS on-disk parsing): %v", err)
+		t.Fatalf("Open() rejected a real mkntfs image: %v", err)
 	}
 	defer fs.Close()
 
-	// If the driver ever learns to parse real NTFS, every contracted
-	// file must be present, correct size, and correct md5.
-	var unsupported int
+	// The real-NTFS reader exists: every contracted file must be present,
+	// correct size, and correct md5.
 	for _, e := range expected {
 		data, err := fs.ReadFile(e.Path)
 		if err != nil {
-			// Not yet supported — record but don't fail. We never
-			// want a green tick on a falsely-passing cross-compat
-			// test. The Skip at the end of the loop is the honest
-			// signal.
-			unsupported++
-			t.Logf("ReadFile(%q) on mkntfs image: %v", e.Path, err)
+			t.Errorf("ReadFile(%q) on mkntfs image: %v", e.Path, err)
 			continue
 		}
 		if uint64(len(data)) != e.Size {
@@ -248,9 +242,6 @@ func TestReadMkntfsImage(t *testing.T) {
 		if got := md5Hex(data); got != e.MD5 {
 			t.Errorf("%s: md5 = %s, want %s", e.Path, got, e.MD5)
 		}
-	}
-	if unsupported == len(expected) {
-		t.Skipf("driver opens real-NTFS images but reads zero contracted files — read-side parser not yet implemented; %d entries pending", len(expected))
 	}
 }
 
