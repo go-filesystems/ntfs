@@ -13,9 +13,11 @@ package filesystem_ntfs
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -43,7 +45,7 @@ func requireNtfs3g(t *testing.T) ntfs3gEnv {
 	}
 	g, err := exec.LookPath("ntfs-3g")
 	if err != nil || e.mkntfs == "" {
-		t.Skip("mkntfs/ntfs-3g not available; skipping gold interop test")
+		goldSkipf(t, "mkntfs/ntfs-3g not available; skipping gold interop test")
 	}
 	e.ntfs3g = g
 	if u, err := exec.LookPath("umount"); err == nil {
@@ -79,11 +81,70 @@ func sh(t *testing.T, name string, args ...string) string {
 	return string(out)
 }
 
+// requireMountEnv names the variable that turns the gold tests from optional to
+// required. Its value is the number of gold tests that must have built an image
+// through an ntfs-3g mount by the end of the run. With it set, every skip in a
+// gold test is a failure (goldSkipf), and so is a -test.run pattern that no
+// longer selects them all (TestMain). Set it only for a run of the gold tests.
+const requireMountEnv = "NTFS_REQUIRE_MOUNT"
+
+// goldImages holds the names of the tests that built an image through a mount.
+// The gold tests do not run in parallel.
+var goldImages = map[string]bool{}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if want, ok := os.LookupEnv(requireMountEnv); ok && code == 0 {
+		if err := goldShortfall(want, len(goldImages)); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+// goldShortfall reports why got gold tests do not satisfy want, the value of
+// NTFS_REQUIRE_MOUNT.
+func goldShortfall(want string, got int) error {
+	n, err := strconv.Atoi(want)
+	if err != nil || n < 1 {
+		return fmt.Errorf("%s=%q is not a positive number of tests", requireMountEnv, want)
+	}
+	if got < n {
+		return fmt.Errorf("%s=%d, but only %d gold test(s) built an image through an ntfs-3g mount", requireMountEnv, n, got)
+	}
+	return nil
+}
+
+func TestGoldShortfall(t *testing.T) {
+	for _, c := range []struct {
+		want string
+		got  int
+		ok   bool
+	}{
+		{"6", 6, true}, {"6", 7, true},
+		{"6", 5, false}, {"6", 0, false},
+		{"", 6, false}, {"0", 0, false}, {"-1", 0, false}, {"yes", 6, false},
+	} {
+		if err := goldShortfall(c.want, c.got); (err == nil) != c.ok {
+			t.Errorf("goldShortfall(%q, %d) = %v, want ok=%v", c.want, c.got, err, c.ok)
+		}
+	}
+}
+
+// goldSkipf skips a gold test, or fails it when NTFS_REQUIRE_MOUNT is set.
+func goldSkipf(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if _, ok := os.LookupEnv(requireMountEnv); ok {
+		t.Fatalf(requireMountEnv+" is set, so this is not a skip: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // buildNtfs3gImage formats an image, mounts it via ntfs-3g, runs populate to
 // write files, unmounts and returns the image path. It skips (not fails) when
 // the FUSE mount cannot be established (e.g. no /dev/fuse in the sandbox),
-// unless NTFS_REQUIRE_MOUNT is set: the CI step that runs as root sets it, so a
-// skip there cannot look like a pass.
+// unless NTFS_REQUIRE_MOUNT is set.
 func buildNtfs3gImage(t *testing.T, e ntfs3gEnv, populate func(mnt string)) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -103,10 +164,7 @@ func buildNtfs3gImage(t *testing.T, e ntfs3gEnv, populate func(mnt string)) stri
 	}
 	out, err := exec.Command(e.ntfs3g, "-o", "streams_interface=windows", img, mnt).CombinedOutput()
 	if err != nil {
-		if os.Getenv("NTFS_REQUIRE_MOUNT") != "" {
-			t.Fatalf("NTFS_REQUIRE_MOUNT is set but the ntfs-3g mount failed: %v\n%s", err, out)
-		}
-		t.Skipf("ntfs-3g mount failed (needs /dev/fuse / privileges): %v\n%s", err, out)
+		goldSkipf(t, "ntfs-3g mount failed (needs /dev/fuse / privileges): %v\n%s", err, out)
 	}
 	mounted := true
 	defer func() {
@@ -120,6 +178,7 @@ func buildNtfs3gImage(t *testing.T, e ntfs3gEnv, populate func(mnt string)) stri
 		t.Fatalf("umount: %v\n%s", err, o)
 	}
 	mounted = false
+	goldImages[t.Name()] = true
 	return img
 }
 
@@ -175,7 +234,7 @@ func TestInterop_ADS_Gold(t *testing.T) {
 		}
 		// The windows streams interface exposes ADS as "file:stream".
 		if err := os.WriteFile(filepath.Join(mnt, "host.txt:author"), adsData, 0o644); err != nil {
-			t.Skipf("ADS write not supported by this ntfs-3g: %v", err)
+			goldSkipf(t, "ADS write not supported by this ntfs-3g: %v", err)
 		}
 	})
 	fs, err := Open(img, 0)
@@ -223,7 +282,7 @@ func TestInterop_Symlink_Gold(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := os.Symlink("target.txt", filepath.Join(mnt, "rel.lnk")); err != nil {
-			t.Skipf("symlink create not supported: %v", err)
+			goldSkipf(t, "symlink create not supported: %v", err)
 		}
 	})
 	fs, err := Open(img, 0)
