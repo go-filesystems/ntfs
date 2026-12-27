@@ -118,6 +118,19 @@ Startup state are not checked; overwriting through the device bypasses any
 journal, so the volume must be offline. Tests compare against ntfs-3g
 (`FuzzExtents` covers hostile images).
 
+A file may be longer than what was ever written to it: NTFS records an
+*initialized size*, and every byte past it reads as zero whatever its clusters
+hold. Registry hives are often in that state. `ReadFile` and `OpenFile` return
+those zeros. `Extents` refuses such a file; `InitializedExtents`
+(`ntfs.InitializedExtentMapper`) maps it, with every other refusal unchanged,
+and says where the zeros start:
+
+```go
+exts, initialized, err := fsys.(ntfs.InitializedExtentMapper).InitializedExtents(path)
+// [0, initialized) is on the device as mapped; [initialized, size) is zeros:
+// do not read it from the device, and do not write there.
+```
+
 ## Untrusted input
 
 An image is attacker-controlled data. Every allocation a value in the image can

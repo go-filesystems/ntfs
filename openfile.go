@@ -118,6 +118,7 @@ func (r *realNTFS) openAttr(a *attribute) (filesystem.File, error) {
 	if rf.size > capBytes {
 		rf.size = capBytes
 	}
+	rf.init = int64(min(a.initSize, uint64(rf.size)))
 	return rf, nil
 }
 
@@ -176,6 +177,7 @@ func (r *realNTFS) openCompressed(a *attribute) (filesystem.File, error) {
 	if f.size > capBytes {
 		f.size = capBytes
 	}
+	f.init = int64(min(a.initSize, uint64(f.size)))
 	return f, nil
 }
 
@@ -187,6 +189,7 @@ type compFile struct {
 	unitClusters int64
 	unitBytes    int64
 	size         int64
+	init         int64 // the initialized size, at most size: zeros from there on
 
 	once sync.Once
 	err  error // the allocated spans must lie inside the image, checked on the first read
@@ -238,8 +241,9 @@ func (f *compFile) ReadAt(p []byte, off int64) (int, error) {
 	if off+want > f.size {
 		want = f.size - off
 	}
-	hi := off + want
-	for u := off / f.unitBytes; u*f.unitBytes < hi; u++ {
+	hi := min(off+want, f.init)
+	clear(p[max(hi-off, 0):want])
+	for u := off / f.unitBytes; off < hi && u*f.unitBytes < hi; u++ {
 		data, err := f.unit(u)
 		if err != nil {
 			return 0, err
@@ -260,6 +264,7 @@ type runsFile struct {
 	starts []int64 // starts[i] is the logical offset of runs[i]; the last is the capacity
 	cs     int64
 	size   int64
+	init   int64 // the initialized size, at most size: zeros from there on
 }
 
 func (f *runsFile) Size() int64  { return f.size }
@@ -267,7 +272,7 @@ func (f *runsFile) Close() error { return nil }
 
 // ReadAt fills p from off: the runs that overlap the window are read into place
 // (each one's last byte must exist in the image, as in ReadFile), sparse runs
-// read as zeros.
+// read as zeros, and so does everything past the initialized size.
 func (f *runsFile) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("ntfs: negative offset %d", off)
@@ -281,10 +286,10 @@ func (f *runsFile) ReadAt(p []byte, off int64) (int, error) {
 	}
 	dst := p[:want]
 	clear(dst)
-	hi := off + want
+	hi := min(off+want, f.init)
 	// The first run that ends after off.
 	i := sort.Search(len(f.runs), func(i int) bool { return f.starts[i+1] > off })
-	for ; i < len(f.runs) && f.starts[i] < hi; i++ {
+	for ; off < hi && i < len(f.runs) && f.starts[i] < hi; i++ {
 		run := f.runs[i]
 		if run.sparse {
 			continue
