@@ -78,6 +78,29 @@ func TestInitializedSizeDoesNotExcuseAForgedRun(t *testing.T) {
 		if _, err := r.readAttrData(a); err == nil {
 			t.Errorf("flags %#x: a run past the image was read", flags)
 		}
+		// By range, a plain stream does not look at those clusters; a compressed
+		// one checks its whole runlist before the first read, wherever that is.
+		f, err := r.openAttr(a)
+		if err != nil {
+			t.Fatalf("flags %#x: openAttr: %v", flags, err)
+		}
+		for _, off := range []int64{0, 200, 10 * 4096} {
+			p := bytes.Repeat([]byte{1}, 10)
+			n, err := f.ReadAt(p, off)
+			if flags != 0 {
+				if n != 0 || err == nil {
+					t.Errorf("compressed: ReadAt(%d) = %d, %v; want a refusal", off, n, err)
+				}
+				continue
+			}
+			want := make([]byte, 10)
+			if off == 0 { // initialized: what the clusters hold
+				want = bytes.Repeat([]byte{0xEE}, 10)
+			}
+			if n != 10 || err != nil || !bytes.Equal(p, want) {
+				t.Errorf("plain: ReadAt(%d) = %d, %v, %x; want %x", off, n, err, p, want)
+			}
+		}
 	}
 }
 
