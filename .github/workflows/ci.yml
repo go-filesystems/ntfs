@@ -84,6 +84,16 @@ jobs:
           go test -short -race -timeout 20m \
             -coverprofile=cover.out -covermode=atomic ./...
 
+      # The *_Gold tests skip when ntfs-3g cannot mount, and the step above
+      # neither runs as root nor prints skips. Here a failed mount is a failure.
+      - name: Interop against ntfs-3g mounts (root)
+        working-directory: ntfs
+        run: |
+          set -euo pipefail
+          go test -c -o ntfs-interop.test .
+          sudo env "PATH=$PATH" NTFS_REQUIRE_PROGS=1 NTFS_REQUIRE_MOUNT=1 \
+            ./ntfs-interop.test -test.v -test.run '^TestInterop_.*_Gold$'
+
       - name: Enforce coverage floor
         working-directory: ntfs
         run: |

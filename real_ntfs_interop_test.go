@@ -81,7 +81,9 @@ func sh(t *testing.T, name string, args ...string) string {
 
 // buildNtfs3gImage formats an image, mounts it via ntfs-3g, runs populate to
 // write files, unmounts and returns the image path. It skips (not fails) when
-// the FUSE mount cannot be established (e.g. no /dev/fuse in the sandbox).
+// the FUSE mount cannot be established (e.g. no /dev/fuse in the sandbox),
+// unless NTFS_REQUIRE_MOUNT is set: the CI step that runs as root sets it, so a
+// skip there cannot look like a pass.
 func buildNtfs3gImage(t *testing.T, e ntfs3gEnv, populate func(mnt string)) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -101,6 +103,9 @@ func buildNtfs3gImage(t *testing.T, e ntfs3gEnv, populate func(mnt string)) stri
 	}
 	out, err := exec.Command(e.ntfs3g, "-o", "streams_interface=windows", img, mnt).CombinedOutput()
 	if err != nil {
+		if os.Getenv("NTFS_REQUIRE_MOUNT") != "" {
+			t.Fatalf("NTFS_REQUIRE_MOUNT is set but the ntfs-3g mount failed: %v\n%s", err, out)
+		}
 		t.Skipf("ntfs-3g mount failed (needs /dev/fuse / privileges): %v\n%s", err, out)
 	}
 	mounted := true
