@@ -14,7 +14,8 @@ package filesystem_ntfs
 //     ErrCompressed, ErrEncrypted;
 //   - a sparse hole inside [0, size) has no cluster to write to: ErrSparse;
 //   - an initialized size below the data size means the tail reads as zeros
-//     whatever the clusters hold: ErrUninitialized;
+//     whatever the clusters hold: ErrUninitialized (InitializedExtents maps
+//     such a file and says where the zeros start);
 //   - a runlist that does not cover the size, or whose $ATTRIBUTE_LIST
 //     fragments leave a gap in the VCNs: ErrIncomplete.
 //
@@ -25,6 +26,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Typed refusals of Extents; test them with errors.Is.
@@ -123,6 +125,52 @@ func (r *realNTFS) Extents(p string) ([]Extent, error) {
 		return nil, err
 	}
 	return r.recordExtents(rec, fr, p)
+}
+
+// InitializedExtentMapper is implemented by the filesystem Open and OpenReader
+// return for a genuine NTFS volume. It maps the files Extents refuses with
+// ErrUninitialized: Windows allocates some files, registry hives among them,
+// larger than what it has written to them so far.
+type InitializedExtentMapper interface {
+	// InitializedExtents returns the extents of [0, size), as Extents does and
+	// with its other refusals, and the initialized size, at most the data size.
+	//
+	// The bytes of the file from initialized on are zeros WHATEVER the clusters
+	// of the extents hold: a caller that reads the device must supply those
+	// zeros itself, and must not write there, because the bytes would not
+	// become part of the file.
+	InitializedExtents(path string) (extents []Extent, initialized int64, err error)
+}
+
+var _ InitializedExtentMapper = (*realNTFS)(nil)
+
+// InitializedExtents implements InitializedExtentMapper.
+func (r *realNTFS) InitializedExtents(p string) ([]Extent, int64, error) {
+	rec, fr, err := r.resolve(p, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	return r.initializedExtents(rec, fr, p)
+}
+
+// initializedExtents is recordExtents on a copy of fr whose unnamed $DATA is
+// declared initialized up to its data size, so that every other refusal stands.
+func (r *realNTFS) initializedExtents(rec uint64, fr *fileRecord, p string) ([]Extent, int64, error) {
+	whole := *fr
+	whole.attrs = slices.Clone(fr.attrs)
+	var initialized uint64
+	for i := range whole.attrs {
+		if a := &whole.attrs[i]; a.typeCode == attrData && a.name == "" {
+			initialized = min(a.initSize, a.realSize)
+			a.initSize = a.realSize
+			break
+		}
+	}
+	ext, err := r.recordExtents(rec, &whole, p)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ext, int64(initialized), nil // the data size, at most 2^62, was checked
 }
 
 // recordExtents maps the unnamed $DATA of MFT record rec, refusing the

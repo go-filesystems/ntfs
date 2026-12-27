@@ -47,7 +47,7 @@ func TestOpenFileCompressedReadsARangePast64MiB(t *testing.T) {
 		}
 	}
 	r := &realNTFS{f: &memDisk{data: disk}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
-	f, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, runs: runs, realSize: uint64(len(want))})
+	f, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, runs: runs, realSize: uint64(len(want)), initSize: uint64(len(want))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestOpenFileCompressedReadsARangePast64MiB(t *testing.T) {
 
 	// What a 1 MiB read at 66 MiB allocates is bounded by its window (16 units),
 	// not by the 72 MiB of the file.
-	f, _ = r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, runs: runs, realSize: uint64(len(want))})
+	f, _ = r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, runs: runs, realSize: uint64(len(want)), initSize: uint64(len(want))})
 	buf := make([]byte, 1<<20)
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
@@ -128,7 +128,7 @@ func TestBomb_CompressedOpenFileIsBoundedByTheWindow(t *testing.T) {
 	disk := make([]byte, 8*4096)
 	copy(disk[4096:], []byte{0x03, 0x80, 0x01, 0x00, 0x00})
 	bad := &realNTFS{f: &memDisk{data: disk}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
-	h, _ := bad.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, realSize: 4096,
+	h, _ := bad.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: attrFlagCompressed, compUnit: 4, realSize: 4096, initSize: 4096,
 		runs: []dataRun{{lengthClusters: 1, startCluster: 1}, {lengthClusters: 15, sparse: true, startCluster: -1}}})
 	for i := 0; i < 2; i++ {
 		if _, err := h.ReadAt(make([]byte, 8), 0); err == nil {

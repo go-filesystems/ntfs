@@ -1003,13 +1003,18 @@ func (r *realNTFS) readAttrData(a *attribute) ([]byte, error) {
 	if a.flags&attrFlagEncrypted != 0 {
 		return nil, fmt.Errorf("ntfs: encrypted ($EFS) data is not decodable without keys")
 	}
+	if a.isCompressed() && a.initSize < a.realSize {
+		return r.readCompressedInit(a)
+	}
 	if a.isCompressed() {
 		return r.readCompressedRuns(a.runs, a.realSize, a.compUnit)
 	}
 	// Only $DATA may have holes. A sparse $INDEX_ALLOCATION, $ATTRIBUTE_LIST or
 	// $REPARSE_POINT is meaningless, and materialising it would turn a few bytes
 	// of runlist into a buffer of zeros.
-	return r.readRunsOpt(a.runs, a.realSize, a.typeCode == attrData)
+	b, err := r.readRunsOpt(a.runs, a.realSize, a.typeCode == attrData)
+	clearUninit(b, a.initSize)
+	return b, err
 }
 
 // attrBytes returns the content of the first unnamed attribute with the
@@ -1151,6 +1156,7 @@ func (r *realNTFS) listDirRecord(fr *fileRecord) ([]indexEntry, error) {
 		if err != nil {
 			return entries, err
 		}
+		clearUninit(raw, a.initSize) // a zeroed block has no INDX signature: skipped below
 		blkSize := int(r.boot.indexRecordSize)
 		if blkSize == 0 {
 			blkSize = 4096

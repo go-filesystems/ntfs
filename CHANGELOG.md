@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0
+
+- Fix: `ReadFile` and `OpenFile` returned the stale contents of the clusters
+  past a stream's initialized size. Those bytes now read as zeros, as ntfs-3g
+  reads them, in plain and LZNT1-compressed streams; index blocks past the
+  initialized size of `$INDEX_ALLOCATION` are no longer walked.
+- Add `InitializedExtentMapper` (`InitializedExtents`) on the fs returned by
+  `Open`: the extents of a file whose initialized size is below its data size,
+  and that initialized size. `Extents` still refuses such a file with
+  `ErrUninitialized`.
+
 ## v0.7.2
 
 - Extension records reached through `$ATTRIBUTE_LIST` must be in use, carry the

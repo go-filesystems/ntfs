@@ -92,7 +92,7 @@ func TestOpenFileRunsReadsARangePast64MiB(t *testing.T) {
 	clear(want[4096*cs : 6144*cs]) // the hole reads as zeros
 	copy(disk[6000*cs:], want[6144*cs:])
 	r := &realNTFS{f: &memDisk{data: disk}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
-	f, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, runs: runs, realSize: uint64(len(want))})
+	f, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, runs: runs, realSize: uint64(len(want)), initSize: uint64(len(want))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestOpenFileResidentAndCompressedAndRefusals(t *testing.T) {
 		t.Error("an encrypted stream was opened")
 	}
 	// A compressed stream is loaded whole, once, on the first read; its failure is the read's.
-	comp, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: 0x0001, compUnit: 4, realSize: 100,
+	comp, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, flags: 0x0001, compUnit: 4, realSize: 100, initSize: 100,
 		runs: []dataRun{{lengthClusters: 1, startCluster: 99999}}})
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestOpenFileResidentAndCompressedAndRefusals(t *testing.T) {
 		t.Error("a size past 2^62 was opened")
 	}
 	// A forged start cluster cannot wrap, and a run past the image is refused.
-	bad, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: 4096,
+	bad, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: 4096, initSize: 4096,
 		runs: []dataRun{{lengthClusters: 1, startCluster: 1 << 62}}})
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestOpenFileResidentAndCompressedAndRefusals(t *testing.T) {
 	if _, err := bad.ReadAt(make([]byte, 16), 0); err == nil {
 		t.Error("a run at a forged cluster was read")
 	}
-	past, _ := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: 4096,
+	past, _ := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: 4096, initSize: 4096,
 		runs: []dataRun{{lengthClusters: 1, startCluster: 50}}})
 	if _, err := past.ReadAt(make([]byte, 16), 0); err == nil {
 		t.Error("a run past the end of the image was read")
@@ -213,11 +213,12 @@ func BenchmarkReadRangeOfBigFile(b *testing.B) {
 // ReadAt answers or fails; it does not panic, wrap an offset or read outside
 // the image.
 func FuzzOpenFileRuns(f *testing.F) {
-	f.Add(int64(1), int64(10), false, int64(2), int64(5), true, uint64(60000), uint64(0), uint16(64))
-	f.Add(int64(1<<62), int64(1<<62), false, int64(-1), int64(1), false, uint64(1<<63), uint64(1<<62), uint16(9))
-	f.Fuzz(func(t *testing.T, l1, s1 int64, sp1 bool, l2, s2 int64, sp2 bool, size, off uint64, n uint16) {
+	f.Add(int64(1), int64(10), false, int64(2), int64(5), true, uint64(60000), uint64(60000), uint64(0), uint16(64))
+	f.Add(int64(4), int64(10), false, int64(2), int64(5), false, uint64(20000), uint64(5000), uint64(4990), uint16(64))
+	f.Add(int64(1<<62), int64(1<<62), false, int64(-1), int64(1), false, uint64(1<<63), uint64(1<<63), uint64(1<<62), uint16(9))
+	f.Fuzz(func(t *testing.T, l1, s1 int64, sp1 bool, l2, s2 int64, sp2 bool, size, init, off uint64, n uint16) {
 		r := &realNTFS{f: &memDisk{data: make([]byte, 1<<20)}, boot: bootSector{bytesPerSector: 512, sectorsPerCluster: 8}}
-		file, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: size,
+		file, err := r.openAttr(&attribute{typeCode: attrData, nonResident: true, realSize: size, initSize: init,
 			runs: []dataRun{{lengthClusters: l1, startCluster: s1, sparse: sp1}, {lengthClusters: l2, startCluster: s2, sparse: sp2}}})
 		if err != nil {
 			return
